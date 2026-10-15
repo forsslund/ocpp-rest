@@ -23,9 +23,12 @@ is meant to be adopted more widely than the CPMS.
   and `SIM-DAWN-1`.
 - **Every test passes without hardware and without other services.** Run
   them with `uv run pytest`. Use `uv`, never global pip.
-- **Ask before starting, restarting or replacing anything on the lab server
-  (storboxen) or against real boxes.** Others run live sessions there. Local
-  tests against `tools/simbox.py` on your own ports need no permission.
+- **The lab server (storboxen) is Jonas's own** and free to use during
+  development, also as the server for LeanCPMS. Look at what is running
+  before restarting anything there.
+- **Ask before doing anything against real boxes at the stations.** Real
+  drivers charge and pay there. Tests against `tools/simbox.py` need no
+  permission.
 - **Simplicity first.** Build the smallest thing that solves today's need;
   leave the rest until someone needs it.
 - **The README's API and event-log sections are the contract** with
