@@ -1,0 +1,129 @@
+"""The running service: database, gateway, REST server and one OCPP websocket
+listener per port, all in one asyncio loop. `Service` is what `main` runs and
+what the tests start on random ports.
+"""
+from __future__ import annotations
+
+import http
+import logging
+from urllib.parse import unquote
+
+from aiohttp import web
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
+
+from .chargepoint import ChargePoint
+from .config import Settings
+from .db import Database
+from .gateway import Gateway
+from .rest import make_app
+from .store import Store
+
+log = logging.getLogger("ocpp-rest")
+
+
+def cp_id_from_path(path: str) -> str:
+    """'/OCPP16/SIM-AURA-6' -> 'SIM-AURA-6'. The box appends its own id to
+    the configured endpoint (underlag §3)."""
+    p = (path or "").split("?", 1)[0].rstrip("/")
+    return unquote(p.rsplit("/", 1)[-1]) if p else ""
+
+
+class Service:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.db = Database(settings.database_url)
+        self.store = Store(self.db)
+        self.gw = Gateway(settings, self.store)
+        self.runner: web.AppRunner | None = None
+        self.servers = []
+        self.rest_port: int | None = None
+        self.ocpp_ports: list[int] = []
+
+    # --- lifecycle ----------------------------------------------------------
+
+    async def start(self) -> None:
+        await self.db.open()
+        applied = await self.db.migrate()
+        if applied:
+            log.info("migrations applied: %s", ", ".join(applied))
+        self.runner = web.AppRunner(make_app(self.gw), access_log=None)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, self.settings.rest_host, self.settings.rest_port)
+        await site.start()
+        self.rest_port = site._server.sockets[0].getsockname()[1]  # noqa: SLF001 -- port 0 in tests
+        for port in self.settings.ocpp_ports:
+            server = await serve(
+                self._on_connect, self.settings.ocpp_host, port,
+                subprotocols=["ocpp1.6"],
+                ping_interval=None,          # OCPP has its own heartbeat; ws pings upset some boxes
+                process_request=self._process_request,
+                max_size=2 ** 20,
+            )
+            self.servers.append(server)
+            actual = server.sockets[0].getsockname()[1]
+            self.ocpp_ports.append(actual)
+            log.info("OCPP listening on ws://%s:%s/OCPP16/<id>", self.settings.ocpp_host, actual)
+        log.info("REST on http://%s:%s/", self.settings.rest_host, self.rest_port)
+        await self.gw.start_background()
+
+    async def stop(self) -> None:
+        await self.gw.stop_background()
+        for server in self.servers:
+            server.close(close_connections=True)
+        for server in self.servers:
+            try:
+                await server.wait_closed()
+            except Exception:  # noqa: BLE001
+                pass
+        self.servers.clear()
+        if self.runner is not None:
+            await self.runner.cleanup()
+        await self.db.close()
+
+    @property
+    def rest_url(self) -> str:
+        host = self.settings.rest_host if self.settings.rest_host != "0.0.0.0" else "127.0.0.1"
+        return f"http://{host}:{self.rest_port}"
+
+    def ocpp_url(self, index: int = 0) -> str:
+        host = self.settings.ocpp_host if self.settings.ocpp_host != "0.0.0.0" else "127.0.0.1"
+        return f"ws://{host}:{self.ocpp_ports[index]}/OCPP16"
+
+    # --- websocket side -----------------------------------------------------
+
+    async def _process_request(self, connection, request):
+        path = request.path
+        cp_id = cp_id_from_path(path)
+        remote = connection.remote_address[0] if connection.remote_address else None
+        try:
+            decision = await self.gw.admit(cp_id, remote, path, request.headers.get("Authorization"))
+        except Exception:  # noqa: BLE001
+            log.exception("admission check failed for %s", cp_id)
+            decision = (500, "internal error")
+        if decision is None:
+            return None
+        status, text = decision
+        response = connection.respond(http.HTTPStatus(status), text + "\n")
+        if status == 401:
+            response.headers["WWW-Authenticate"] = 'Basic realm="ocpp-rest", charset="UTF-8"'
+        return response
+
+    async def _on_connect(self, connection) -> None:
+        cp_id = cp_id_from_path(connection.request.path)
+        remote = connection.remote_address[0] if connection.remote_address else "?"
+        log.info("=== %s connected (path=%s, from %s)", cp_id, connection.request.path, remote)
+        cp = ChargePoint(cp_id, connection, self.gw)
+        await self.gw.register(cp)
+        self.gw.spawn(cp.ensure_capabilities(), name=f"ensure_caps:{cp_id}")
+        reason = "closed"
+        try:
+            await cp.start()
+        except ConnectionClosed as e:
+            reason = str(e)
+            log.info("=== %s disconnected (%s)", cp_id, e)
+        except Exception as e:  # noqa: BLE001
+            reason = f"{type(e).__name__}: {e}"
+            log.exception("=== %s: handler crashed", cp_id)
+        finally:
+            await self.gw.unregister(cp, reason)

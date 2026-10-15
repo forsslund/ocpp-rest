@@ -1,0 +1,806 @@
+"""The gateway: connected charge points, bookkeeping, the commands the REST
+layer exposes, and the background loops (TTL expiry, safety-net refresh, wire
+log retention). All knowledge of *how* a ChargeAmps box is actually controlled
+sits here.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+
+from ocpp.exceptions import OCPPError
+from ocpp.v16 import call
+
+from .auth import hash_key, parse_basic_auth, verify_key
+from .config import Settings
+from .events import Events
+from .store import Store
+from .util import now_utc
+from .verify import DIVERGENT_VERDICTS, verify
+
+log = logging.getLogger("ocpp-rest.gw")
+
+
+class GatewayError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass
+class VerifyState:
+    last_verdict: str | None = None
+    streak: int = 0        # consecutive divergent samples since last (re)send
+    resends: int = 0
+    reported: bool = False
+
+
+@dataclass
+class CpState:
+    """What we know about a charge point, keyed on its id. Survives reconnects
+    (underlag §6.10: state must hang on the id, not the connection)."""
+    id: str
+    boot: dict | None = None
+    capabilities: dict = field(default_factory=dict)
+    connectors: dict[int, dict] = field(default_factory=dict)   # connectorId -> status record
+    meter: dict[int, dict] = field(default_factory=dict)        # connectorId -> parsed MeterValues
+    verification: dict[int, VerifyState] = field(default_factory=dict)
+    hydrated: bool = False
+
+    def _cap_int(self, key: str, fallback: int) -> int:
+        try:
+            return int(self.capabilities.get(key, fallback))
+        except (TypeError, ValueError):
+            return fallback
+
+    def max_stack_level(self) -> int:
+        """ChargeProfileMaxStackLevel from the box (Aura 7, Dawn 32). Highest
+        stackLevel wins, and a profile somebody left on the transaction (the
+        lab left stackLevel 4 in Dawn) silently shadows ours otherwise -- the
+        box answers Accepted and carries on. Fallback is Aura's, the lowest seen."""
+        return self._cap_int("ChargeProfileMaxStackLevel", 7)
+
+    def max_periods(self) -> int:
+        return self._cap_int("ChargingScheduleMaxPeriods", 8)
+
+    def number_of_connectors(self) -> int | None:
+        n = self._cap_int("NumberOfConnectors", 0)
+        return n or None
+
+
+def _f(value):
+    return None if value is None else float(value)
+
+
+class Gateway:
+    def __init__(self, settings: Settings, store: Store, clock=None):
+        self.settings = settings
+        self.store = store
+        self.clock = clock or now_utc          # replaceable for replay tests
+        self.events = Events(store, self.now)
+        self.states: dict[str, CpState] = {}
+        self.connections: dict[str, "ChargePoint"] = {}   # noqa: F821
+        self._call_locks: dict[str, asyncio.Lock] = {}
+        self._apply_locks: dict[str, asyncio.Lock] = {}
+        self._tasks: set[asyncio.Task] = set()
+        self._bg: list[asyncio.Task] = []
+        self._recent_tags: dict[str, float] = {}        # id_tag -> monotonic deadline
+        self._new_ids: dict[str, deque[float]] = {}     # remote address -> monotonic admit times
+        self._last_touch: dict[str, float] = {}
+        self.started_at = self.now()
+
+    # --- plumbing -----------------------------------------------------------
+
+    def now(self) -> datetime:
+        return self.clock()
+
+    def spawn(self, coro, name: str | None = None) -> asyncio.Task:
+        task = asyncio.create_task(coro, name=name)
+        self._tasks.add(task)
+        task.add_done_callback(self._task_done)
+        return task
+
+    def _task_done(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            log.error("background task %s failed: %r", task.get_name(), task.exception())
+
+    async def drain(self) -> None:
+        """Wait for every spawned task (tests and replay)."""
+        while self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+
+    def state_for(self, cp_id: str) -> CpState:
+        st = self.states.get(cp_id)
+        if st is None:
+            st = self.states[cp_id] = CpState(cp_id)
+        return st
+
+    async def hydrate_state(self, cp_id: str) -> CpState:
+        st = self.state_for(cp_id)
+        if not st.hydrated:
+            row = await self.store.get_chargepoint(cp_id)
+            if row:
+                st.boot = st.boot or row.get("boot")
+                st.capabilities = st.capabilities or (row.get("capabilities") or {})
+            # Last StatusNotification per connector, so an offline box (or one
+            # that has not spoken since our restart) still lists its connectors.
+            for c in await self.store.list_connectors(cp_id):
+                st.connectors.setdefault(c["connector_id"], {
+                    "status": c["status"], "error_code": c["error_code"], "ts": c["updated_at"],
+                    "info": c["info"], "vendor_error_code": c["vendor_error_code"]})
+            st.hydrated = True
+        return st
+
+    async def touch(self, cp_id: str) -> None:
+        """last_seen_at, throttled to once a minute per box."""
+        mono = time.monotonic()
+        if mono - self._last_touch.get(cp_id, 0) > 60:
+            self._last_touch[cp_id] = mono
+            await self.store.touch_chargepoint(cp_id, self.now())
+
+    # --- admission (§4.2) ---------------------------------------------------
+
+    async def admit(self, cp_id: str, remote_address, path: str,
+                    auth_header: str | None) -> tuple[int, str] | None:
+        """None = accept the handshake; else (http_status, text) to reject.
+
+        Open by default (§4.2): an unknown id gets a row with claimed=false and
+        is observed; somebody claims it later with PUT. The installer's only
+        job is the right wss:// address, and "has my box even tried to
+        connect?" is answered by GET /chargers?claimed=false, never by an
+        authentication failure."""
+        async def refuse(status: int, text: str, reason: str):
+            log.warning("%s: refused (%s) from %s path=%s", cp_id or "<no id>", reason,
+                        remote_address, path)
+            await self.events.emit("unknown_chargepoint", cp_id or None, remote_address=remote_address,
+                                   path=path, admitted=False, reason=reason)
+            return status, text
+
+        if not cp_id:
+            return await refuse(404, "missing charge point id", "missing_id")
+        row = await self.store.get_chargepoint(cp_id)
+        if row is None:
+            if self.settings.admission != "open":
+                return await refuse(404, "unknown charge point", "closed")
+            # Spam protection: a bound on unclaimed rows in total, and on new
+            # ids per remote address per hour (sliding window, in memory).
+            if await self.store.count_unclaimed() >= self.settings.max_unclaimed:
+                return await refuse(429, "too many unclaimed charge points", "max_unclaimed")
+            if not self._new_id_allowed(remote_address):
+                return await refuse(429, "too many new charge points from this address", "rate_limited")
+            row = await self.store.admit_unknown_chargepoint(cp_id, remote_address, self.now())
+            log.info("%s: unknown charge point admitted unclaimed from %s -- claim it with "
+                     "PUT /chargers/%s", cp_id, remote_address, cp_id)
+            await self.events.emit("unknown_chargepoint", cp_id, remote_address=remote_address,
+                                   path=path, admitted=True, reason=None)
+        if not row["allowed"]:
+            return await refuse(404, "unknown charge point", "not_allowed")
+        if row["auth_key_hash"]:
+            creds = parse_basic_auth(auth_header)
+            if creds is None or not verify_key(creds[1], row["auth_key_hash"]):
+                log.warning("%s: basic auth failed from %s", cp_id, remote_address)
+                await self.events.emit("error", cp_id, where="handshake",
+                                       message=f"basic auth failed from {remote_address}")
+                return 401, "authentication required"
+            if creds[0] != cp_id:
+                # Profile 1 says username = charge point id; the password is
+                # what actually proves identity, so only warn.
+                log.warning("%s: basic auth username %r differs from charge point id", cp_id, creds[0])
+        return None
+
+    def _new_id_allowed(self, remote_address) -> bool:
+        """Count a new id against its remote address; False when the hourly
+        budget is spent. Refusals are not counted, so a box that retries after
+        the window opens again."""
+        now = time.monotonic()
+        window = self._new_ids.setdefault(str(remote_address), deque())
+        while window and now - window[0] > 3600:
+            window.popleft()
+        if len(window) >= self.settings.new_ids_per_ip_per_hour:
+            return False
+        window.append(now)
+        return True
+
+    async def register(self, cp) -> None:
+        old = self.connections.get(cp.id)
+        if old is not None and old is not cp:
+            # Dawn came back from a new LTE IP while the dead socket was still
+            # open; the old one reported its close eight minutes later.
+            log.warning("%s: new connection from %s supersedes the one from %s",
+                        cp.id, cp.remote_address, old.remote_address)
+            old.superseded = True
+            self.spawn(old.close("superseded by a newer connection"), name=f"close_old:{cp.id}")
+        self.connections[cp.id] = cp
+        await self.hydrate_state(cp.id)
+        self._last_touch[cp.id] = time.monotonic()
+        await self.store.mark_connected(cp.id, cp.remote_address, self.now())
+        await self.events.emit("connected", cp.id, remote_address=cp.remote_address)
+
+    async def unregister(self, cp, reason) -> None:
+        # Clean up per connection, not per id: a stale socket's cleanup must
+        # never remove a newer live connection (underlag §8).
+        if self.connections.get(cp.id) is cp:
+            del self.connections[cp.id]
+            await self.events.emit("disconnected", cp.id, reason=str(reason))
+        else:
+            log.info("%s: stale connection closed (%s); the live one stays", cp.id, reason)
+
+    async def require_chargepoint(self, cp_id: str) -> dict:
+        row = await self.store.get_chargepoint(cp_id)
+        if row is None:
+            raise GatewayError(f"unknown charge point {cp_id}", 404)
+        return row
+
+    async def require_connection(self, cp_id: str):
+        cp = self.connections.get(cp_id)
+        if cp is None:
+            await self.require_chargepoint(cp_id)
+            raise GatewayError(f"{cp_id} is not connected", 409)
+        return cp
+
+    # --- OCPP calls ---------------------------------------------------------
+
+    async def call(self, cp, payload) -> dict:
+        """Send one call and return the response as a dict. At most one
+        outstanding call per charge point (Aura serialisation, §4.1 guarantee
+        10). A CALLERROR from the box becomes a GatewayError -- quirks must
+        show, never be swallowed (suppress=False)."""
+        lock = self._call_locks.setdefault(cp.id, asyncio.Lock())
+        async with lock:
+            if self.connections.get(cp.id) is not cp:
+                raise GatewayError(f"{cp.id}: connection is gone", 409)
+            try:
+                result = await cp.call(payload, suppress=False)
+            except TimeoutError:
+                raise GatewayError(
+                    f"{cp.id} did not answer within {self.settings.call_timeout_s:g} s", 504)
+            except OCPPError as e:
+                raise GatewayError(f"{type(e).__name__}: {getattr(e, 'description', '') or e}", 502)
+            except Exception as e:  # noqa: BLE001
+                raise GatewayError(f"{type(e).__name__}: {e}", 502)
+        return dict(getattr(result, "__dict__", {}) or {})
+
+    async def _command(self, cp, action: str, payload, args: dict, caller: str) -> dict:
+        try:
+            result = await self.call(cp, payload)
+        except GatewayError as e:
+            await self.events.emit("command", cp.id, action=action, args=args,
+                                   result={"error": str(e), "status": e.status}, caller=caller)
+            raise
+        await self.events.emit("command", cp.id, action=action, args=args, result=result, caller=caller)
+        return result
+
+    # --- limits -------------------------------------------------------------
+
+    def validate_limit(self, amps, phases) -> tuple[float, int]:
+        try:
+            amps = float(amps)
+            phases = int(phases)
+        except (TypeError, ValueError):
+            raise GatewayError("amps must be a number and phases 1 or 3")
+        if phases not in (1, 3):
+            raise GatewayError("phases must be 1 or 3")
+        if amps != 0 and not (self.settings.min_amps <= amps <= self.settings.max_amps):
+            raise GatewayError(
+                f"amps must be 0 (pause) or {self.settings.min_amps:g}-{self.settings.max_amps:g}")
+        return amps, phases
+
+    def _ttl(self, ttl_s) -> tuple[int | None, datetime | None]:
+        """ttl_s None -> default; 0 -> never expires."""
+        if ttl_s is None:
+            ttl_s = self.settings.default_limit_ttl_s
+        try:
+            ttl_s = int(ttl_s)
+        except (TypeError, ValueError):
+            raise GatewayError("ttl_s must be an integer number of seconds")
+        if ttl_s < 0:
+            raise GatewayError("ttl_s must be >= 0")
+        if ttl_s == 0:
+            return None, None
+        return ttl_s, self.now() + timedelta(seconds=ttl_s)
+
+    def build_tx_profile(self, connector_id: int, transaction_id: int, amps: float, phases: int,
+                         stack_level: int, max_periods: int, now: datetime) -> tuple[dict, int | None]:
+        """The only form that works on Aura fw 155 (underlag §1): TxProfile +
+        transactionId, per outlet. The profile id is reused per outlet so a
+        new limit *replaces* instead of stacking (§6.5 -- verified on both
+        Aura and Dawn 2026-08-26). stackLevel must be the box's max (§6.5b).
+
+        With the safety net on, the schedule has two periods (underlag §7.1):
+        the desired limit for SAFETY_WINDOW_S, then the fallback forever. The
+        box ticks the schedule itself, so if ocpp-rest dies the car drops to
+        the fallback without anyone alive to order it. `Absolute` with
+        startSchedule=now so every re-issue restarts the window (a Relative
+        schedule would count from the transaction start). UNVERIFIED ON
+        HARDWARE -- see README.
+        """
+        s = self.settings
+        periods = [{"startPeriod": 0, "limit": amps, "numberPhases": phases}]
+        schedule: dict = {"chargingRateUnit": "A", "chargingSchedulePeriod": periods}
+        window = None
+        if s.safety_net and max_periods >= 2:
+            window = s.safety_window_s
+            periods.append({"startPeriod": window, "limit": s.safety_fallback_amps,
+                            "numberPhases": s.safety_fallback_phases})
+            kind = "Absolute"
+            schedule["startSchedule"] = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            kind = "Relative"
+        profile = {
+            "chargingProfileId": 100 + connector_id,
+            "stackLevel": stack_level,
+            "transactionId": transaction_id,
+            "chargingProfilePurpose": "TxProfile",
+            "chargingProfileKind": kind,
+            "chargingSchedule": schedule,
+        }
+        return profile, window
+
+    async def apply_limit(self, cp_id: str, connector_id: int, reason: str = "") -> dict | None:
+        """Send a TxProfile for the connector's running transaction with the
+        desired limit (or the default). Record what was sent and what the box
+        said. Returns the issued row, or None if nothing could be sent."""
+        lock = self._apply_locks.setdefault(cp_id, asyncio.Lock())
+        async with lock:
+            cp = self.connections.get(cp_id)
+            tx = await self.store.active_transaction(cp_id, connector_id)
+            if cp is None or tx is None:
+                return None
+            desired = await self.store.get_desired(cp_id, connector_id)
+            if desired is not None:
+                amps, phases, ttl_s = float(desired["amps"]), int(desired["phases"]), desired["ttl_s"]
+            else:
+                amps, phases, ttl_s = self.settings.default_amps, self.settings.default_phases, None
+            st = self.state_for(cp_id)
+            if not st.capabilities:
+                # stackLevel must be the box's max; read capabilities rather
+                # than guess (Dawn once got fallback 7 when a PUT beat the
+                # read -- fine, 7 > 4, but luck).
+                await cp.read_capabilities()
+            now = self.now()
+            profile, window = self.build_tx_profile(
+                connector_id, tx["id"], amps, phases, st.max_stack_level(), st.max_periods(), now)
+            try:
+                r = await self.call(cp, call.SetChargingProfile(
+                    connector_id=connector_id, cs_charging_profiles=profile))
+                status = str(r.get("status"))
+            except GatewayError as e:
+                status = f"error: {e}"
+            prev = await self.store.get_issued(cp_id, connector_id)
+            changed = (prev is None or float(prev["amps"]) != amps or int(prev["phases"]) != phases
+                       or prev["transaction_id"] != tx["id"])
+            issued = await self.store.set_issued(
+                cp_id, connector_id, amps=amps, phases=phases, transaction_id=tx["id"],
+                profile_id=profile["chargingProfileId"], stack_level=profile["stackLevel"],
+                sent_at=now, changed_at=now if changed else prev["changed_at"], box_status=status,
+                safety_window_s=window, reason=reason)
+            if changed:
+                st.verification.pop(connector_id, None)
+            log.info("%s: TxProfile %g A %s-phase -> connector %s (tx %s) [%s] -> %s",
+                     cp_id, amps, phases, connector_id, tx["id"], reason, status)
+            await self.events.emit(
+                "limit_sent", cp_id, connector_id=connector_id, transaction_id=tx["id"],
+                amps=amps, phases=phases, ttl_s=ttl_s, profile_id=profile["chargingProfileId"],
+                stack_level=profile["stackLevel"], box_status=status, reason=reason,
+                safety_window_s=window)
+            return issued
+
+    async def set_limit(self, cp_id: str, connector_id: int, amps, phases, ttl_s=None,
+                        reason: str | None = None, set_by: str = "rest") -> dict:
+        """PUT limit: store the desired limit and apply it now if a transaction
+        is running; otherwise it applies when the next one starts."""
+        await self.require_chargepoint(cp_id)
+        amps, phases = self.validate_limit(amps, phases)
+        ttl, expires_at = self._ttl(ttl_s)
+        desired = await self.store.set_desired(
+            cp_id, connector_id, amps=amps, phases=phases, ttl_s=ttl, expires_at=expires_at,
+            set_by=set_by, reason=reason, now=self.now())
+        tx = await self.store.active_transaction(cp_id, connector_id)
+        out = {"desired": self._desired_json(desired), "applied": False, "transaction_id": None,
+               "box_status": None}
+        if tx is None:
+            out["note"] = "no running transaction -- the limit applies at the next start"
+            return out
+        out["transaction_id"] = tx["id"]
+        if cp_id not in self.connections:
+            out["note"] = "charge point not connected -- the limit applies when it is"
+            return out
+        issued = await self.apply_limit(cp_id, connector_id, reason=reason or "rest")
+        out["applied"] = issued is not None
+        out["box_status"] = issued["box_status"] if issued else None
+        return out
+
+    async def clear_limit(self, cp_id: str, connector_id: int) -> dict:
+        await self.require_chargepoint(cp_id)
+        removed = await self.store.delete_desired(cp_id, connector_id)
+        out = {"removed": removed is not None, "applied": False,
+               "default": {"amps": self.settings.default_amps, "phases": self.settings.default_phases}}
+        tx = await self.store.active_transaction(cp_id, connector_id)
+        if tx is not None and cp_id in self.connections:
+            issued = await self.apply_limit(cp_id, connector_id, reason="limit_cleared")
+            out["applied"] = issued is not None
+            out["box_status"] = issued["box_status"] if issued else None
+        return out
+
+    async def expire_limits(self) -> int:
+        """Desired limits past their TTL revert to the default (§4.1 guarantee 2)."""
+        n = 0
+        for d in await self.store.expired_desired(self.now()):
+            cp_id, connector_id = d["chargepoint_id"], d["connector_id"]
+            await self.store.delete_desired(cp_id, connector_id)
+            n += 1
+            log.info("%s connector %s: desired limit %g A/%s-ph (set by %s) expired -> default",
+                     cp_id, connector_id, d["amps"], d["phases"], d["set_by"])
+            await self.events.emit(
+                "limit_expired", cp_id, connector_id=connector_id,
+                had_amps=_f(d["amps"]), had_phases=d["phases"], set_by=d["set_by"],
+                now_amps=self.settings.default_amps, now_phases=self.settings.default_phases)
+            if cp_id in self.connections and await self.store.active_transaction(cp_id, connector_id):
+                await self.apply_limit(cp_id, connector_id, reason="limit_expired")
+        return n
+
+    async def refresh_profiles(self) -> int:
+        """Re-issue every active profile so the box's dead-man window never
+        runs out while we are alive (§4.1 guarantee 3). Boxes that are silent
+        are skipped -- they would only time out, and letting their schedule
+        fall back is the point."""
+        jobs = []
+        for tx in await self.store.active_transactions():
+            cp = self.connections.get(tx["chargepoint_id"])
+            if cp is None or not tx["connector_id"] or not cp.responsive:
+                continue
+            jobs.append(self.apply_limit(tx["chargepoint_id"], tx["connector_id"], reason="refresh"))
+        if jobs:
+            await asyncio.gather(*jobs, return_exceptions=True)
+        return len(jobs)
+
+    # --- transactions -------------------------------------------------------
+
+    async def close_transaction_inferred(self, cp_id: str, tx: dict, reason: str) -> None:
+        now = self.now()
+        final = await self.store.stop_transaction(
+            cp_id, tx["id"], meter_stop_wh=tx["last_meter_wh"], stopped_at=now, reason=reason)
+        if tx["connector_id"]:
+            await self.store.delete_issued(cp_id, tx["connector_id"])
+            self.state_for(cp_id).verification.pop(tx["connector_id"], None)
+        wh = None
+        if final["meter_start_wh"] is not None and final["meter_stop_wh"] is not None:
+            wh = final["meter_stop_wh"] - final["meter_start_wh"]
+        log.info("%s: transaction %s assumed over (%s)", cp_id, tx["id"], reason)
+        await self.events.emit(
+            "session_end", cp_id, connector_id=tx["connector_id"], transaction_id=tx["id"],
+            id_tag=final["id_tag"], meter_start_wh=final["meter_start_wh"],
+            meter_stop_wh=final["meter_stop_wh"], wh_delivered=wh, started_at=final["started_at"],
+            stopped_at=now, reason=reason, inferred=True)
+
+    # --- commands -----------------------------------------------------------
+
+    async def remote_start(self, cp_id: str, connector_id: int, id_tag: str = "OCPP-REST",
+                           amps=None, phases=None, ttl_s=None, caller: str = "rest") -> dict:
+        cp = await self.require_connection(cp_id)
+        if amps is not None:
+            a, p = self.validate_limit(amps, phases or self.settings.default_phases)
+            ttl, expires_at = self._ttl(ttl_s)
+            await self.store.set_desired(cp_id, connector_id, amps=a, phases=p, ttl_s=ttl,
+                                         expires_at=expires_at, set_by=caller, reason="start",
+                                         now=self.now())
+        # Aura has AuthorizeRemoteTxRequests: true, so the box will ask us to
+        # authorize this tag before StartTransaction. Accept it for a while so
+        # curl debugging works without pushing an authorization first (§4.3).
+        self._recent_tags[id_tag] = time.monotonic() + self.settings.remote_start_grace_s
+        args = {"id_tag": id_tag, "connector_id": connector_id}
+        r = await self._command(cp, "RemoteStartTransaction",
+                                call.RemoteStartTransaction(**args), args, caller)
+        return {"status": r.get("status"),
+                "note": "the transaction starts when the box sends StartTransaction; "
+                        "a TxProfile is issued automatically"}
+
+    async def remote_stop(self, cp_id: str, connector_id: int, caller: str = "rest") -> dict:
+        cp = await self.require_connection(cp_id)
+        tx = await self.store.active_transaction(cp_id, connector_id)
+        if tx is None:
+            raise GatewayError(f"no running transaction on connector {connector_id}", 409)
+        args = {"transaction_id": tx["id"]}
+        r = await self._command(cp, "RemoteStopTransaction",
+                                call.RemoteStopTransaction(**args), args, caller)
+        return {"status": r.get("status"), "transaction_id": tx["id"]}
+
+    async def unlock(self, cp_id: str, connector_id: int, caller: str = "rest") -> dict:
+        cp = await self.require_connection(cp_id)
+        args = {"connector_id": connector_id}
+        r = await self._command(cp, "UnlockConnector", call.UnlockConnector(**args), args, caller)
+        return {"status": r.get("status")}
+
+    async def raw(self, cp_id: str, action: str, kwargs: dict, caller: str = "rest") -> dict:
+        """Any ocpp.v16.call class with its kwargs. The lab's admin API,
+        preserved: it is what made the discoveries possible without restarts."""
+        cp = await self.require_connection(cp_id)
+        cls = getattr(call, action, None)
+        if cls is None or not isinstance(cls, type):
+            raise GatewayError(f"unknown OCPP action {action}")
+        try:
+            payload = cls(**kwargs)
+        except TypeError as e:
+            raise GatewayError(f"bad arguments for {action}: {e}")
+        return await self._command(cp, action, payload, kwargs, caller)
+
+    # --- admission management (REST) ---------------------------------------
+
+    @staticmethod
+    def chargepoint_json(row: dict) -> dict:
+        return {"id": row["id"], "name": row.get("name"), "allowed": row.get("allowed", True),
+                "claimed": row.get("claimed", False),
+                "has_auth_key": bool(row.get("auth_key_hash")),
+                "remote_address": row.get("remote_address"),
+                "first_seen_at": row.get("first_seen_at"), "last_seen_at": row.get("last_seen_at"),
+                "created_at": row.get("created_at"), "updated_at": row.get("updated_at")}
+
+    async def put_chargepoint(self, cp_id: str, body: dict) -> dict:
+        """Upsert admission. This is also the *claim* (§4.2): core is the only
+        caller, so any PUT flips claimed to true."""
+        kwargs: dict = {}
+        if "name" in body:
+            kwargs["name"] = body["name"]
+        if "allowed" in body:
+            kwargs["allowed"] = bool(body["allowed"])
+        else:
+            existing = await self.store.get_chargepoint(cp_id)
+            if existing is None:
+                kwargs["allowed"] = True
+        if "auth_key" in body:
+            key = body["auth_key"]
+            if key is not None and not isinstance(key, str):
+                raise GatewayError("auth_key must be a string or null")
+            kwargs["auth_key_hash"] = hash_key(key) if key else None
+        row = await self.store.upsert_chargepoint(cp_id, self.now(), **kwargs)
+        if not row["allowed"]:
+            await self.close_connection(cp_id, "admission revoked")
+        return self.chargepoint_json(row)
+
+    async def delete_chargepoint(self, cp_id: str) -> None:
+        if not await self.store.delete_chargepoint(cp_id):
+            raise GatewayError(f"unknown charge point {cp_id}", 404)
+        await self.close_connection(cp_id, "admission removed")
+
+    async def close_connection(self, cp_id: str, reason: str) -> None:
+        cp = self.connections.get(cp_id)
+        if cp is not None:
+            await cp.close(reason)
+
+    # --- authorization (§4.3) -----------------------------------------------
+
+    async def authorize(self, cp_id: str, id_tag: str, source: str) -> tuple[str, dict]:
+        row = None
+        deadline = self._recent_tags.get(id_tag)
+        if deadline is not None and deadline < time.monotonic():
+            self._recent_tags.pop(id_tag, None)
+            deadline = None
+        if self.settings.accept_all_tags:
+            result = "Accepted"
+        elif deadline is not None:
+            result = "Accepted"
+        else:
+            row = await self.store.get_authorization(id_tag)
+            if row is None:
+                result = "Invalid"
+            elif row["expires_at"] is not None and row["expires_at"] <= self.now():
+                result = "Expired"
+            elif row["chargepoint_ids"] is not None and cp_id not in row["chargepoint_ids"]:
+                result = "Invalid"
+            else:
+                result = "Accepted"
+        await self.events.emit("authorize", cp_id, id_tag=id_tag, result=result, source=source)
+        info: dict = {"status": result}
+        if row is not None and result == "Accepted":
+            if row["expires_at"] is not None:
+                info["expiry_date"] = row["expires_at"].astimezone(timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ")
+            if row["parent_id_tag"]:
+                info["parent_id_tag"] = row["parent_id_tag"]
+        return result, info
+
+    async def put_authorization(self, id_tag: str, body: dict) -> dict:
+        from .util import parse_ts
+        expires_at = None
+        if body.get("expires_at") is not None:
+            expires_at = parse_ts(body["expires_at"])
+            if expires_at is None:
+                raise GatewayError("expires_at must be an ISO 8601 timestamp")
+        cps = body.get("chargepoint_ids")
+        if cps is not None and (not isinstance(cps, list) or not all(isinstance(c, str) for c in cps)):
+            raise GatewayError("chargepoint_ids must be a list of strings or null")
+        return await self.store.upsert_authorization(
+            id_tag, expires_at=expires_at, chargepoint_ids=cps,
+            parent_id_tag=body.get("parent_id_tag"), note=body.get("note"), now=self.now())
+
+    # --- verification (§4.1 guarantees 6 and 7) -----------------------------
+
+    async def verify_sample(self, cp_id: str, connector_id: int) -> dict:
+        st = self.state_for(cp_id)
+        issued = await self.store.get_issued(cp_id, connector_id)
+        v = verify(issued, st.meter.get(connector_id))
+        if v["verdict"] == "pending":
+            return v
+        vs = st.verification.setdefault(connector_id, VerifyState())
+        tx_id = issued["transaction_id"] if issued else None
+        if vs.last_verdict is not None and vs.last_verdict != v["verdict"]:
+            await self.events.emit(
+                "limit_verification", cp_id, connector_id=connector_id, transaction_id=tx_id,
+                old_verdict=vs.last_verdict, verdict=v["verdict"], detail=v["detail"],
+                issued_amps=_f(issued["amps"]) if issued else None,
+                issued_phases=issued["phases"] if issued else None, measured=v["measured"])
+        vs.last_verdict = v["verdict"]
+        if v["verdict"] == "over":
+            log.warning("%s connector %s: %s", cp_id, connector_id, v["detail"])
+        if issued is not None and v["verdict"] in DIVERGENT_VERDICTS:
+            vs.streak += 1
+            if vs.streak >= self.settings.divergence_samples:
+                vs.streak = 0
+                if vs.resends == 0:
+                    # Re-send once: a lost profile comes back, a nearly full
+                    # car does not. That is the separator (§4.1 guarantee 6).
+                    vs.resends = 1
+                    log.info("%s connector %s: %s for %s samples -- re-sending the profile once",
+                             cp_id, connector_id, v["verdict"], self.settings.divergence_samples)
+                    self.spawn(self.apply_limit(cp_id, connector_id, reason="divergence_resend"),
+                               name=f"resend:{cp_id}:{connector_id}")
+                elif not vs.reported:
+                    vs.reported = True
+                    await self.events.emit(
+                        "limit_divergence", cp_id, connector_id=connector_id, transaction_id=tx_id,
+                        issued_amps=_f(issued["amps"]), issued_phases=issued["phases"],
+                        measured=v["measured"], verdict=v["verdict"], resends=vs.resends)
+        else:
+            vs.streak = 0
+            if v["verdict"] == "ok":
+                vs.resends = 0
+                vs.reported = False
+        return v
+
+    # --- background loops ---------------------------------------------------
+
+    async def start_background(self) -> None:
+        s = self.settings
+        self._bg.append(asyncio.create_task(
+            self._loop(self.expire_limits, s.expiry_check_interval_s, "expiry")))
+        if s.safety_net and s.refresh_interval_s > 0:
+            self._bg.append(asyncio.create_task(
+                self._loop(self.refresh_profiles, s.refresh_interval_s, "refresh")))
+        self._bg.append(asyncio.create_task(self._loop(self.prune_wire_log, 3600, "wire_prune")))
+
+    async def stop_background(self) -> None:
+        for t in self._bg:
+            t.cancel()
+        await asyncio.gather(*self._bg, return_exceptions=True)
+        self._bg.clear()
+        for t in list(self._tasks):
+            t.cancel()
+        await asyncio.gather(*list(self._tasks), return_exceptions=True)
+
+    async def _loop(self, fn, interval: float, name: str) -> None:
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                await fn()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                log.exception("%s loop failed", name)
+
+    async def prune_wire_log(self) -> int:
+        before = self.now() - timedelta(days=self.settings.wire_log_retention_days)
+        n = await self.store.prune_wire(before)
+        if n:
+            log.info("wire log: pruned %s rows older than %s days", n, self.settings.wire_log_retention_days)
+        return n
+
+    # --- snapshots for REST (§4.4) ------------------------------------------
+
+    @staticmethod
+    def _desired_json(d: dict | None) -> dict | None:
+        if d is None:
+            return None
+        return {"amps": _f(d["amps"]), "phases": d["phases"], "ttl_s": d["ttl_s"],
+                "expires_at": d["expires_at"], "set_by": d["set_by"], "reason": d["reason"],
+                "set_at": d["set_at"]}
+
+    @staticmethod
+    def _issued_json(i: dict | None) -> dict | None:
+        if i is None:
+            return None
+        return {"amps": _f(i["amps"]), "phases": i["phases"], "transaction_id": i["transaction_id"],
+                "profile_id": i["profile_id"], "stack_level": i["stack_level"], "sent_at": i["sent_at"],
+                "changed_at": i["changed_at"], "box_status": i["box_status"],
+                "safety_window_s": i["safety_window_s"], "reason": i["reason"]}
+
+    def _connector_json(self, st: CpState | None, n: int, tx, desired, issued) -> dict:
+        status = (st.connectors.get(n) if st else None) or {}
+        meter = (st.meter.get(n) if st else None) or {}
+        cur = meter.get("current") or {}
+        volt = meter.get("voltage") or {}
+        energy_session = None
+        if meter.get("energy_wh") is not None and tx and tx["meter_start_wh"] is not None:
+            energy_session = int(round(meter["energy_wh"])) - tx["meter_start_wh"]
+        v = verify(issued, meter or None)
+        return {
+            "connector": n,
+            "status": status.get("status"),
+            "error_code": status.get("error_code"),
+            "status_ts": status.get("ts"),
+            "transaction": {
+                "id": tx["id"], "id_tag": tx["id_tag"], "started_at": tx["started_at"],
+                "learned": tx["learned"], "meter_start_wh": tx["meter_start_wh"],
+                "authorized": tx["authorized"],
+            } if tx else None,
+            "amps": {p: cur.get(p) for p in ("L1", "L2", "L3")},
+            "voltage": {p: volt.get(p) for p in ("L1", "L2", "L3")},
+            "power_w": meter.get("power_w"),
+            "energy_wh": None if meter.get("energy_wh") is None else int(round(meter["energy_wh"])),
+            "energy_session_wh": energy_session,
+            "meter_ts": meter.get("timestamp"),
+            "desired_limit": self._desired_json(desired),
+            "issued_limit": self._issued_json(issued),
+            "verification": {"verdict": v["verdict"], "detail": v["detail"]},
+        }
+
+    async def charger_snapshot(self, row: dict) -> dict:
+        cp_id = row["id"]
+        cp = self.connections.get(cp_id)
+        # Hydrating pulls the last known connectors from Postgres, so an
+        # offline box does not show connectors: [] (§4.4).
+        st = await self.hydrate_state(cp_id)
+        boot = (st.boot if st and st.boot else row.get("boot")) or None
+        caps = (st.capabilities if st and st.capabilities else row.get("capabilities")) or {}
+        active = {t["connector_id"]: t for t in await self.store.active_transactions(cp_id)
+                  if t["connector_id"]}
+        desired = {d["connector_id"]: d for d in await self.store.list_desired(cp_id)}
+        issued = {i["connector_id"]: i for i in await self.store.list_issued(cp_id)}
+        ids = set(active) | set(desired) | set(issued)
+        if st:
+            ids |= {c for c in st.connectors if c != 0}
+            ids |= {c for c in st.meter if c != 0}
+            n = st.number_of_connectors()
+            if n:
+                ids |= set(range(1, n + 1))
+        return {
+            "id": cp_id,
+            "name": row.get("name"),
+            "allowed": row.get("allowed", True),
+            "claimed": row.get("claimed", False),
+            "connected": cp is not None,
+            "responsive": bool(cp and cp.responsive),
+            "silence_s": round(cp.silence(), 1) if cp else None,
+            "connected_at": cp.connected_at if cp else None,
+            "remote_address": cp.remote_address if cp else row.get("remote_address"),
+            "first_seen_at": row.get("first_seen_at"),
+            "last_seen_at": row.get("last_seen_at"),
+            "boot": boot,
+            "capabilities": caps,
+            "box_status": (st.connectors.get(0) or {}).get("status") if st else None,
+            "connectors": [self._connector_json(st, n, active.get(n), desired.get(n), issued.get(n))
+                           for n in sorted(ids)],
+        }
+
+    async def chargers_snapshot(self, claimed: bool | None = None) -> list[dict]:
+        rows = await self.store.list_chargepoints(claimed)
+        known = {r["id"] for r in rows}
+        out = [await self.charger_snapshot(r) for r in rows]
+        if claimed is None:
+            for cp_id in self.connections:
+                if cp_id not in known:
+                    out.append(await self.charger_snapshot({"id": cp_id, "name": None, "allowed": True}))
+        return out
+
+    async def one_charger_snapshot(self, cp_id: str) -> dict:
+        row = await self.store.get_chargepoint(cp_id)
+        if row is None:
+            if cp_id in self.connections:
+                row = {"id": cp_id, "name": None, "allowed": True}
+            else:
+                raise GatewayError(f"unknown charge point {cp_id}", 404)
+        return await self.charger_snapshot(row)

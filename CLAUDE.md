@@ -1,0 +1,45 @@
+# Working in ocpp-rest
+
+Read `README.md` first, then the latest entries in `LOGBOOK.md`.
+
+ocpp-rest is the gateway between OCPP 1.6J charge points and REST, with an
+append-only event log. It is a component of LeanCPMS
+(github.com/forsslund/leancpms) but lives in its own repository, because it
+is meant to be adopted more widely than the CPMS.
+
+## Rules
+
+- **Keep it minimal and policy-free.** It knows charge points, connectors
+  and transactions. It does not know organizations, sites, fuse groups or
+  prices, and it does not balance load. Do not move logic into it; the
+  control surface per outlet is current limit, number of phases, and phase
+  selection where the hardware supports it.
+- **The hardware is the truth, not the specification.** Nothing a box says
+  is trusted until it shows up in measured values. The lab notes the code
+  cites as "underlag §n" are `ocpp-rest-underlag.md` in the lab repository
+  `ocpplab`.
+- **Never use real serial numbers or box ids** in code, tests, fixtures or
+  docs. Simulated boxes are `SIM-*`; the replay fixtures use `SIM-AURA-6`
+  and `SIM-DAWN-1`.
+- **Every test passes without hardware and without other services.** Run
+  them with `uv run pytest`. Use `uv`, never global pip.
+- **Ask before starting, restarting or replacing anything on the lab server
+  (storboxen) or against real boxes.** Others run live sessions there. Local
+  tests against `tools/simbox.py` on your own ports need no permission.
+- **Simplicity first.** Build the smallest thing that solves today's need;
+  leave the rest until someone needs it.
+- **License is not chosen.** It is to be more permissive than LeanCPMS's
+  AGPL. Do not add license headers or a LICENSE file until it is decided.
+  The repository is private until the gateway runs unattended on real
+  hardware.
+
+## Conventions
+
+Code, comments and commit messages in English; `LOGBOOK.md` in Swedish.
+After a substantial day's work, append a dated entry to `LOGBOOK.md`: what
+was done, what was measured, what it means, what is open.
+
+The project lead (Jonas) decides direction but does not review code line by
+line, and agents do most of the maintenance. Established choices need no
+defence. An unfamiliar choice must be explained: what it is, who else does
+it, and what has not been thought through.
