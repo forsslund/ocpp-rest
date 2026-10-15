@@ -28,6 +28,11 @@ is meant to be adopted more widely than the CPMS.
   tests against `tools/simbox.py` on your own ports need no permission.
 - **Simplicity first.** Build the smallest thing that solves today's need;
   leave the rest until someone needs it.
+- **The README's API and event-log sections are the contract** with
+  LeanCPMS and anyone else. Propose changes to them to Jonas and wait.
+- **Review.** Before the first release, small changes may go straight to
+  `main`; larger changes go as a pull request. After the first release,
+  every change is a pull request that Jonas approves.
 - **License is not chosen.** It is to be more permissive than LeanCPMS's
   AGPL. Do not add license headers or a LICENSE file until it is decided.
   The repository is private until the gateway runs unattended on real
