@@ -19,7 +19,8 @@ def _bool(value: str | None, default: bool = False) -> bool:
 
 @dataclass
 class Settings:
-    database_url: str = "postgresql:///cpms"
+    # One SQLite file (architecture §4.3); created with its directory on start.
+    database_path: str = "./ocpp-rest.sqlite3"
 
     # The boxes reach us over different paths (Auras through the WireGuard
     # tunnel on 9000, Dawn over 4G and a port forward on 8011) -- hence a list.
@@ -79,7 +80,11 @@ class Settings:
     def from_env(cls, env=None) -> "Settings":
         e = os.environ if env is None else env
         s = cls()
-        s.database_url = e.get("DATABASE_URL", s.database_url)
+        s.database_path = e.get("DATABASE_PATH") or s.database_path
+        if e.get("DATABASE_URL"):
+            logging.getLogger("ocpp-rest").warning(
+                "DATABASE_URL is ignored since v0.3 -- ocpp-rest uses SQLite at DATABASE_PATH (%s)",
+                s.database_path)
         s.ocpp_host = e.get("OCPP_HOST", s.ocpp_host)
         if e.get("OCPP_PORTS"):
             s.ocpp_ports = [int(p) for p in e["OCPP_PORTS"].split(",") if p.strip()]

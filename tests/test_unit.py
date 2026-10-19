@@ -116,6 +116,9 @@ def test_settings_from_env_and_validation():
     assert s.admission == "closed" and s.max_unclaimed == 5 and s.new_ids_per_ip_per_hour == 10
     assert s.default_limit_ttl_s == 120 and s.api_key is None
     assert Settings.from_env({}).admission == "open"
+    assert Settings.from_env({}).database_path == "./ocpp-rest.sqlite3"
+    assert Settings.from_env({"DATABASE_PATH": "/var/lib/ocpp-rest/db.sqlite3"}).database_path == \
+        "/var/lib/ocpp-rest/db.sqlite3"
     # the pre-release name still works: true -> open, false -> closed
     assert Settings.from_env({"OCPP_ACCEPT_UNKNOWN": "true"}).admission == "open"
     assert Settings.from_env({"OCPP_ACCEPT_UNKNOWN": "false"}).admission == "closed"

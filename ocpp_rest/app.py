@@ -32,7 +32,7 @@ def cp_id_from_path(path: str) -> str:
 class Service:
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.db = Database(settings.database_url)
+        self.db = Database(settings.database_path)
         self.store = Store(self.db)
         self.gw = Gateway(settings, self.store)
         self.runner: web.AppRunner | None = None

@@ -1,4 +1,4 @@
-"""End-to-end, in process: a real gateway on random ports against cpms_test,
+"""End-to-end, in process: a real gateway on random ports with its own SQLite file,
 simulated boxes connecting over real websockets, REST over real HTTP."""
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ async def start_and_wait(api: Api, box, cp_id="SIM-A", n=1, **body):
 
 async def test_health(service, api):
     st, h = await api.get("/health")
-    assert st == 200 and h["ok"] and h["db_ok"] and h["version"] == "0.2.0"
+    assert st == 200 and h["ok"] and h["db_ok"] and h["version"] == "0.3.0"
     assert h["chargers_connected"] == 0
 
 
@@ -159,7 +159,7 @@ async def test_offline_snapshot_keeps_connectors(service, service_factory, api, 
     assert ch["boot"]["charge_point_model"] == "AURA" and ch["box_status"] == "Available"
     assert [(c["connector"], c["status"]) for c in ch["connectors"]] == [(1, "Available"), (2, "Available")]
     assert all(c["status_ts"] and c["error_code"] == "NoError" for c in ch["connectors"])
-    # ...and not only from memory: a fresh process reads the same picture from Postgres
+    # ...and not only from memory: a fresh process reads the same picture from the database
     other = await service_factory()
     api2 = await Api(other.rest_url).open()
     try:
