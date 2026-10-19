@@ -3,6 +3,7 @@ simulated boxes connecting over real websockets, REST over real HTTP."""
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from urllib.parse import quote
 
 from ocpp_rest.events import EVENT_FIELDS
@@ -219,7 +220,7 @@ async def test_remote_start_issues_default_profile(service, api, simbox):
     prof = simbox.profiles[101]
     assert prof.tx_id == tx and prof.purpose == "TxProfile" and prof.kind == "Absolute"
     assert prof.periods == [{"start": 0, "limit": 6.0, "phases": 3},
-                            {"start": 600, "limit": 6.0, "phases": 1}]   # dead-man schedule
+                            {"start": 900, "limit": 6.0, "phases": 1}]   # dead-man schedule
 
     ch = await api.charger("SIM-A")
     assert ch["connected"] and ch["responsive"] and ch["box_status"] == "Available"
@@ -230,7 +231,7 @@ async def test_remote_start_issues_default_profile(service, api, simbox):
     assert c1["transaction"]["learned"] is False and c1["transaction"]["authorized"] is True
     assert c1["desired_limit"] is None
     assert c1["issued_limit"]["amps"] == 6 and c1["issued_limit"]["phases"] == 3
-    assert c1["issued_limit"]["box_status"] == "Accepted" and c1["issued_limit"]["safety_window_s"] == 600
+    assert c1["issued_limit"]["box_status"] == "Accepted" and c1["issued_limit"]["safety_window_s"] == 900
     assert c1["issued_limit"]["transaction_id"] == tx and c1["issued_limit"]["profile_id"] == 101
 
     async def verified():
@@ -256,7 +257,7 @@ async def test_remote_start_issues_default_profile(service, api, simbox):
     ls = ev["limit_sent"][0]
     assert ls["transaction_id"] == tx and ls["data"] == {
         "amps": 6.0, "phases": 3, "ttl_s": None, "profile_id": 101, "stack_level": 7,
-        "box_status": "Accepted", "reason": "session_start", "safety_window_s": 600}
+        "box_status": "Accepted", "reason": "session_start", "safety_window_s": 900}
     mv = [e for e in ev["meter_values"] if e["connector_id"] == 1][-1]
     assert mv["transaction_id"] == tx and set(mv["data"]["current"]) == {"L1", "L2", "L3"}
     idle = await wait_event(api, "meter_values", connector_id=2)     # idle connector: no tx, 0 A
@@ -438,6 +439,58 @@ async def test_safety_net_off_uses_v01_profile(service_factory, simbox_factory):
         prof = box.profiles[101]
         assert prof.kind == "Relative" and len(prof.periods) == 1
         assert connector(await api.charger("SIM-O"), 1)["issued_limit"]["safety_window_s"] is None
+    finally:
+        await api.close()
+
+
+async def test_same_limit_is_not_resent(service, api, simbox):
+    # Every SetChargingProfile makes an Aura flap for ~6 s (lab 2026-09-02),
+    # so a balancer repeating its decision must not reach the box.
+    await start_and_wait(api, simbox)
+    c = simbox.connectors[1]
+    received = simbox.profiles_received                       # the session_start profile
+    # clearing a limit that is not there, when the box already runs the default: nothing sent
+    st, r = await api.delete("/chargers/SIM-A/connectors/1/limit")
+    assert st == 200 and r["applied"] is True and r["box_status"] == "Accepted"
+    st, r = await api.put("/chargers/SIM-A/connectors/1/limit", {"amps": 16, "phases": 3, "ttl_s": 60})
+    assert st == 200 and r["applied"] and "note" not in r
+    await wait_for(lambda: simbox.effective_limit(c)["amps"] == 16)
+    assert simbox.profiles_received == received + 1
+    sent_before = len(await api.events(event="limit_sent"))
+
+    for _ in range(3):
+        st, r = await api.put("/chargers/SIM-A/connectors/1/limit", {"amps": 16, "phases": 3, "ttl_s": 120})
+        assert st == 200 and r["applied"] is True and r["box_status"] == "Accepted"
+        assert "not re-sent" in r["note"] and r["desired"]["ttl_s"] == 120    # the TTL is renewed
+    await asyncio.sleep(0.3)
+    assert simbox.profiles_received == received + 1
+    assert len(await api.events(event="limit_sent")) == sent_before
+    issued = connector(await api.charger("SIM-A"), 1)["issued_limit"]
+    assert issued["amps"] == 16 and issued["reason"] == "rest"                # still the first send's row
+
+    # a different limit (phases) is sent at once
+    st, r = await api.put("/chargers/SIM-A/connectors/1/limit", {"amps": 16, "phases": 1, "ttl_s": 120})
+    assert st == 200 and "note" not in r
+    await wait_for(lambda: simbox.effective_limit(c)["phases"] == 1)
+    assert simbox.profiles_received == received + 2
+
+
+async def test_refresh_leaves_recent_profiles_alone(service_factory, simbox_factory):
+    svc = await service_factory(safety_window_s=3, refresh_interval_s=1)      # check every 0.25 s
+    box = await simbox_factory(svc, cp_id="SIM-Q")
+    api = await Api(svc.rest_url).open()
+    try:
+        await start_and_wait(api, box, cp_id="SIM-Q")
+        await api.put("/chargers/SIM-Q/connectors/1/limit", {"amps": 16, "phases": 3, "ttl_s": 0, "reason": "change"})
+        await asyncio.sleep(2.6)
+        sent = [e for e in await api.events(event="limit_sent", chargepoint_id="SIM-Q")]
+        after = sent[[e["data"]["reason"] for e in sent].index("change"):]
+        assert [e["data"]["reason"] for e in after[1:]] == ["refresh"] * (len(after) - 1)
+        assert len(after) >= 3
+        ts = [datetime.fromisoformat(e["ts"]) for e in after]
+        gaps = [(b - a).total_seconds() for a, b in zip(ts, ts[1:])]
+        # never sooner than REFRESH_INTERVAL_S minus one check, never later than the interval plus one
+        assert all(0.7 <= g <= 1.4 for g in gaps), gaps
     finally:
         await api.close()
 

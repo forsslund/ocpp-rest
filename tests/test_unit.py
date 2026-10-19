@@ -63,14 +63,14 @@ def test_parse_meter_values_units_and_raw():
 def test_build_tx_profile_safety_net_and_off():
     gw = Gateway(make_settings(), store=None)
     profile, window = gw.build_tx_profile(2, 1042, 16.0, 1, stack_level=32, max_periods=100, now=T0)
-    assert window == 600
+    assert window == 900
     assert profile["chargingProfileId"] == 102 and profile["stackLevel"] == 32
     assert profile["transactionId"] == 1042 and profile["chargingProfilePurpose"] == "TxProfile"
     assert profile["chargingProfileKind"] == "Absolute"
     assert profile["chargingSchedule"]["startSchedule"] == "2026-09-01T10:00:00Z"
     assert profile["chargingSchedule"]["chargingSchedulePeriod"] == [
         {"startPeriod": 0, "limit": 16.0, "numberPhases": 1},
-        {"startPeriod": 600, "limit": 6.0, "numberPhases": 1}]
+        {"startPeriod": 900, "limit": 6.0, "numberPhases": 1}]
     # a box that cannot take two periods gets the single-period Relative form
     profile, window = gw.build_tx_profile(1, 7, 10.0, 3, stack_level=7, max_periods=1, now=T0)
     assert window is None and profile["chargingProfileKind"] == "Relative"
