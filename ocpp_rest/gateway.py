@@ -93,6 +93,7 @@ class Gateway:
         self._recent_tags: dict[str, float] = {}        # id_tag -> monotonic deadline
         self._new_ids: dict[str, deque[float]] = {}     # remote address -> monotonic admit times
         self._last_touch: dict[str, float] = {}
+        self.rate_limit_exempt: frozenset[str] = frozenset()   # --sim boxes (all from loopback)
         self.started_at = self.now()
 
     # --- plumbing -----------------------------------------------------------
@@ -173,7 +174,7 @@ class Gateway:
             # ids per remote address per hour (sliding window, in memory).
             if await self.store.count_unclaimed() >= self.settings.max_unclaimed:
                 return await refuse(429, "too many unclaimed charge points", "max_unclaimed")
-            if not self._new_id_allowed(remote_address):
+            if cp_id not in self.rate_limit_exempt and not self._new_id_allowed(remote_address):
                 return await refuse(429, "too many new charge points from this address", "rate_limited")
             row = await self.store.admit_unknown_chargepoint(cp_id, remote_address, self.now())
             log.info("%s: unknown charge point admitted unclaimed from %s -- claim it with "

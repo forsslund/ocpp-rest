@@ -73,7 +73,7 @@ def caller(request: web.Request) -> str:
     return request.headers.get("X-Caller") or "rest"
 
 
-def make_app(gw: Gateway) -> web.Application:
+def make_app(gw: Gateway, sim=None) -> web.Application:
 
     @web.middleware
     async def errors(request, handler):
@@ -248,4 +248,90 @@ def make_app(gw: Gateway) -> web.Application:
     r.add_get("/events", events)
     r.add_get("/events/{seq}", event)
     r.add_get("/wire", wire)
+    if sim is not None:
+        add_sim_routes(app, sim)
     return app
+
+
+def add_sim_routes(app: web.Application, sim) -> None:
+    """The driver's side of `--sim` mode (ocpp_rest/sim.py). Only mounted
+    when the gateway runs a scenario; the consumer uses the ordinary API
+    for everything else."""
+
+    def box_for(request):
+        box = sim.boxes.get(request.match_info["id"])
+        if box is None:
+            raise GatewayError(f"no simulated box {request.match_info['id']}", 404)
+        return box
+
+    def sim_connector(request, box) -> int:
+        n = connector_id(request)
+        if n not in box.connectors:
+            raise GatewayError(f"{box.cfg.cp_id} has no connector {n}")
+        return n
+
+    def car_args(body: dict) -> dict:
+        out = {}
+        if body.get("max_amps") is not None:
+            try:
+                out["max_amps"] = float(body["max_amps"])
+            except (TypeError, ValueError):
+                raise GatewayError("max_amps must be a number")
+            if out["max_amps"] <= 0:
+                raise GatewayError("max_amps must be positive")
+        if body.get("phases") is not None:
+            if body["phases"] not in (1, 3):
+                raise GatewayError("phases must be 1 or 3")
+            out["phases"] = body["phases"]
+        if "full_after_wh" in body:
+            v = body["full_after_wh"]
+            if v is not None and (not isinstance(v, (int, float)) or v < 0):
+                raise GatewayError("full_after_wh must be a number >= 0 or null")
+            out["full_after_wh"] = v
+        return out
+
+    async def sim_list(request):
+        return respond({"boxes": [b.state() for b in sim.boxes.values()]})
+
+    async def sim_one(request):
+        return respond(box_for(request).state())
+
+    async def sim_plug(request):
+        box = box_for(request)
+        n = sim_connector(request, box)
+        body = await read_body(request)
+        car = car_args(body)
+        if car:
+            box.set_car(n, **car)
+        return respond(await box.plug(n, body.get("id_tag") or None))
+
+    async def sim_unplug(request):
+        box = box_for(request)
+        return respond(await box.unplug(sim_connector(request, box)))
+
+    async def sim_car(request):
+        box = box_for(request)
+        n = sim_connector(request, box)
+        return respond(box.set_car(n, **car_args(await read_body(request))))
+
+    async def sim_drop(request):
+        box = box_for(request)
+        mode = (await read_body(request)).get("mode", "silent")
+        if mode not in ("silent", "close"):
+            raise GatewayError("mode must be silent or close")
+        await box.drop_link(mode)
+        return respond({"id": box.cfg.cp_id, "link": box.link})
+
+    async def sim_restore(request):
+        box = box_for(request)
+        await box.restore_link()
+        return respond({"id": box.cfg.cp_id, "link": box.link})
+
+    r = app.router
+    r.add_get("/sim", sim_list)
+    r.add_get("/sim/{id}", sim_one)
+    r.add_post("/sim/{id}/connectors/{n}/plug", sim_plug)
+    r.add_post("/sim/{id}/connectors/{n}/unplug", sim_unplug)
+    r.add_post("/sim/{id}/connectors/{n}/car", sim_car)
+    r.add_post("/sim/{id}/drop-link", sim_drop)
+    r.add_post("/sim/{id}/restore-link", sim_restore)

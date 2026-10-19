@@ -1,9 +1,11 @@
 """Entrypoint: `uv run ocpp-rest` or `uv run python -m ocpp_rest`.
 
     OCPP_PORTS=9000,8011 REST_PORT=8080 uv run ocpp-rest
+    uv run ocpp-rest --sim scenario.yaml          # simulated boxes, see sim.py
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
 import os
@@ -13,6 +15,7 @@ import sys
 from . import __version__
 from .app import Service
 from .config import Settings
+from .sim import ScenarioError
 
 log = logging.getLogger("ocpp-rest")
 
@@ -63,13 +66,29 @@ async def _main(settings: Settings) -> None:
     await service.stop()
 
 
+def parse_args(argv=None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="ocpp-rest", description="OCPP 1.6J <-> REST gateway. Configuration is environment "
+        "variables (see README and .env.example).")
+    p.add_argument("--sim", metavar="SCENARIO", default=None,
+                   help="run the simulated boxes of a scenario file in-process and mount /sim "
+                        "(env OCPP_REST_SIM)")
+    p.add_argument("--version", action="version", version=f"ocpp-rest {__version__}")
+    return p.parse_args(argv)
+
+
 def run() -> None:
+    args = parse_args()
     settings = Settings.from_env()
+    if args.sim:
+        settings.sim_scenario = args.sim
     configure_logging(settings.log_level)
     try:
         asyncio.run(_main(settings))
     except KeyboardInterrupt:
         pass
+    except ScenarioError as e:
+        sys.exit(f"ocpp-rest: {e}")
 
 
 if __name__ == "__main__":
