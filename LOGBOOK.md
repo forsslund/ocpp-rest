@@ -85,3 +85,18 @@ REST-API:t och händelseloggens format är oförändrade. `/sim`-endpointsen och
   också med en upprepad `PUT` med samma värden i hårdvarutestet.
 - Dödmansgreppet är fortfarande ovisat på hårdvara. Fönstret är nu 15 min
   som standard; hårdvarutestet i README använder fortfarande 180/60 s.
+
+## 2026-10-19 — publik adress, skannrar och proxy
+
+ocpp-rest v0.3 kör på storboxen under pm2 (tunneln `10.10.10.1:9000`) och
+nås också som `wss://ocpp.leancpms.com/OCPP16/<id>` via Apache. Inom en
+minut efter att certifikatet syntes i de publika certifikatloggarna kom
+skannrar och frågade efter `/.env`, `/login` och ett fyrtiotal andra
+sökvägar. Varje anrop blev en oclaimad laddbox, och eftersom alla kom från
+proxyns adress tog spärren på nya id per adress och timme slut, så att en
+riktig box också hade fått 429.
+
+Åtgärder: Apache släpper bara websocket-uppgraderingar under `/OCPP16/`
+fram. Gatewayn svarar 426 på vanliga HTTP-anrop före admission (ingen rad,
+inget event), och tar boxens adress ur `X-Forwarded-For` när anropet kommer
+från en adress i `TRUSTED_PROXIES`. Tre nya tester, 52 totalt.

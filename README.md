@@ -78,6 +78,7 @@ curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/plug -d '{"max_amps":
 | `OCPP_ADMISSION` | `open` | `open`: unknown charge points are admitted unclaimed and observed; `closed`: they get 404. See "Admission" below. (`OCPP_ACCEPT_UNKNOWN` `true`/`false` is the deprecated alias) |
 | `OCPP_MAX_UNCLAIMED` | `200` | open mode: total unclaimed rows before further unknown boxes get 429 |
 | `OCPP_NEW_IDS_PER_IP_PER_HOUR` | `10` | open mode: new ids admitted per remote address per hour (sliding window, in memory) |
+| `TRUSTED_PROXIES` | – | comma-separated addresses of reverse proxies (e.g. Apache terminating `wss://`) whose `X-Forwarded-For` gives the box's real address; without it every box behind the proxy shares the proxy's address and its per-address limit |
 | `OCPP_ACCEPT_ALL_TAGS` | `false` | dev: every `Authorize`/`StartTransaction` is `Accepted` |
 | `DEFAULT_AMPS` / `DEFAULT_PHASES` | `6` / `3` | limit issued when no desired limit exists |
 | `DEFAULT_LIMIT_TTL_S` | `300` | TTL of a `PUT …/limit` without `ttl_s` (`ttl_s: 0` = never expires) |
@@ -168,6 +169,8 @@ up (claim or delete something). Known ids are never rate limited.
 hosted instance where every box is provisioned in advance and an unexpected
 id is itself the signal. In both modes `allowed: false` means 404
 (`reason: "not_allowed"`) and a live connection is closed.
+
+A plain HTTP request (no `Upgrade: websocket`) gets 426 before admission and leaves no row and no event: on a public host, scanners probe every path within minutes of a certificate appearing.
 
 Per-box Basic Auth (`auth_key`) is opt-in and set at claim time, so "does it
 connect at all?" never competes with "is the key right?".

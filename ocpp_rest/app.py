@@ -30,6 +30,16 @@ def cp_id_from_path(path: str) -> str:
     return unquote(p.rsplit("/", 1)[-1]) if p else ""
 
 
+def client_address(peer: str | None, headers, trusted: frozenset[str]) -> str | None:
+    """The box's address: the peer, or -- behind a trusted proxy -- the last
+    address the proxy appended to X-Forwarded-For."""
+    if peer in trusted:
+        forwarded = [a.strip() for a in (headers.get("X-Forwarded-For") or "").split(",") if a.strip()]
+        if forwarded:
+            return forwarded[-1]
+    return peer
+
+
 class Service:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -103,10 +113,19 @@ class Service:
 
     # --- websocket side -----------------------------------------------------
 
+    def _remote(self, connection, request) -> str | None:
+        peer = connection.remote_address[0] if connection.remote_address else None
+        return client_address(peer, request.headers, self.settings.trusted_proxies)
+
     async def _process_request(self, connection, request):
+        # A plain HTTP request is not a charge point: internet scanners probe
+        # every public host for /.env, /login, ... Refuse before admission so
+        # they create no rows, no events and use none of the per-address budget.
+        if (request.headers.get("Upgrade") or "").lower() != "websocket":
+            return connection.respond(http.HTTPStatus.UPGRADE_REQUIRED, "websocket upgrade required\n")
         path = request.path
         cp_id = cp_id_from_path(path)
-        remote = connection.remote_address[0] if connection.remote_address else None
+        remote = self._remote(connection, request)
         try:
             decision = await self.gw.admit(cp_id, remote, path, request.headers.get("Authorization"))
         except Exception:  # noqa: BLE001
@@ -122,9 +141,10 @@ class Service:
 
     async def _on_connect(self, connection) -> None:
         cp_id = cp_id_from_path(connection.request.path)
-        remote = connection.remote_address[0] if connection.remote_address else "?"
-        log.info("=== %s connected (path=%s, from %s)", cp_id, connection.request.path, remote)
+        remote = self._remote(connection, connection.request)
+        log.info("=== %s connected (path=%s, from %s)", cp_id, connection.request.path, remote or "?")
         cp = ChargePoint(cp_id, connection, self.gw)
+        cp.remote_address = remote
         await self.gw.register(cp)
         self.gw.spawn(cp.ensure_capabilities(), name=f"ensure_caps:{cp_id}")
         reason = "closed"
