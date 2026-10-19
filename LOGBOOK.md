@@ -20,3 +20,68 @@ Koden flyttad hit från `ocpplab/ocpp-rest` med ren historik, version 0.2.
 Nästa steg enligt byggordningen: köra gatewayn obevakat på en riktig box.
 Kvar att visa på hårdvara: dödmansgreppet, paus på 0 A, långa sessioner och
 flappandet vid profilsändning.
+
+## 2026-10-19 — PRD-skiva 0 utan hårdvara: SQLite, wire-loggen som filer, `--sim`, färre profilsändningar
+
+Gjort (gren `slice0-sqlite-sim`, version 0.3.0):
+
+- **SQLite i stället för Postgres** (architecture §4.3). En fil,
+  `DATABASE_PATH` (standard `./ocpp-rest.sqlite3`), WAL och
+  `synchronous=FULL`. Alla satser körs på en egen tråd, så event-loopen
+  blockeras inte och det finns bara en skrivare. `seq` är AUTOINCREMENT:
+  ökar alltid, återanvänds aldrig och får inga luckor med en skrivare.
+  FULL i stället för den vanliga NORMAL: vid strömavbrott kan NORMAL tappa
+  de sista commitarna, och en konsument som redan läst de `seq`-numren
+  skulle hoppa över de nya händelser som får samma nummer. Migreringarna
+  börjar om på 0001; labbdatabaserna migreras inte. Postgres är helt
+  borttaget (psycopg ut), `DATABASE_URL` ignoreras med en varning. Testerna
+  behöver ingen databasserver längre: varje test får en egen fil.
+- **Wire-loggen är filer**: `WIRE_LOG_DIR/<laddbox>/<datum>.jsonl`
+  (standard `./wire`, UTC-datum), samma radformat som replay-fixturerna,
+  så en inspelad dag kan spelas upp direkt (testat). `WIRE_LOG_RETENTION_DAYS`
+  raderar gamla dagfiler varje timme. `GET /wire` läser filerna; raderna har
+  samma fält som förut utom det interna `id`. Laddbox-id kodas till en säker
+  katalog, så ett id från en okänd box kan inte ta sig ut ur katalogen.
+- **`--sim`-läge**: `ocpp-rest --sim scenario.yaml` (eller `OCPP_REST_SIM`)
+  kör scenariots simboxar i samma process. De ansluter via loopback till
+  gatewayns egen OCPP-lyssnare, så allt ovanför websocketen är samma kod som
+  för riktiga boxar och alla egenheter finns kvar. Styrning under `/sim/...`
+  (plug, unplug, car, drop-link, restore-link), monterat bara i sim-läge.
+  Id måste börja med `SIM-`. Simboxen har ingen tidsacceleration.
+  `tools/simbox.py` har flyttat till `ocpp_rest/simbox.py`; den gamla vägen
+  finns kvar som kommandorad.
+- **Färre profilsändningar** (labbfyndet 2026-09-02: Aura fw 155 flappar
+  Charging ↔ SuspendedEVSE i ~6 s vid varje SetChargingProfile, ~25 %
+  energiförlust). En `PUT …/limit`, `DELETE …/limit` eller TTL-utgång som
+  inte ändrar amps, faser, stackLevel eller fönster skickar ingenting. Bara
+  TTL:en förnyas, och svaret säger det i `note`. Det enda periodiska
+  omskicket är dödmansgreppets refresh. Den kontrollerar var
+  `REFRESH_INTERVAL_S/4` och skickar bara profiler som annars skulle bli
+  äldre än intervallet. En nyss skickad ändring följs därför inte av en
+  onödig refresh. Nya standardvärden: `SAFETY_WINDOW_S` 600 → 900 och
+  `REFRESH_INTERVAL_S` 120 → 600, en fjärdedel så många omskick. Villkoret
+  refresh < fönster håller med 300 s marginal för en refresh som går i
+  timeout och nästa försök. Priset: om ocpp-rest dör går bilarna på sin
+  senaste gräns i upp till 15 minuter i stället för 10.
+
+Mätt: 49 tester gröna (`uv run pytest`, ~30 s), utan Postgres. `--sim
+examples/sim.yaml` provkört från kommandoraden på lediga portar: tre boxar
+ansluter, `plug` fungerar och de stängs rent vid SIGTERM. Ingen riktig box
+och inte storboxen har rörts.
+
+Vad det betyder: LeanCPMS kan byggas mot `ocpp-rest --sim` utan att starta
+egna simboxar, och gatewayn kan köras på en Raspberry Pi utan databasserver.
+REST-API:t och händelseloggens format är oförändrade. `/sim`-endpointsen och
+`note` vid oförändrad gräns är tillägg.
+
+Öppet:
+
+- **Behöver Jonas OK:** architecture §5 säger att `--sim` ska fungera "with
+  no websocket involved". Här finns websocketen, men bara inne i processen.
+  LeanCPMS ser aldrig någon websocket, och det är det minsta sättet att hålla
+  sim och hårdvara lika. Antingen ändras formuleringen i §5, eller så byggs
+  en simulering utan OCPP senare.
+- Att färre omskick verkligen tar bort flappandet måste visas på en Aura. Ta
+  också med en upprepad `PUT` med samma värden i hårdvarutestet.
+- Dödmansgreppet är fortfarande ovisat på hårdvara. Fönstret är nu 15 min
+  som standard; hårdvarutestet i README använder fortfarande 180/60 s.

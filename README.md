@@ -1,13 +1,14 @@
 # ocpp-rest
 
-OCPP 1.6J ⇄ REST gateway with a Postgres-backed, append-only event log. One
-process, asyncio, no framework beyond aiohttp, no ORM. Everything it knows is
-inspectable with `curl` and `psql`.
+OCPP 1.6J ⇄ REST gateway with an append-only event log. One process,
+asyncio, no framework beyond aiohttp, no ORM, no database server: state is
+one SQLite file, the raw wire log is files. Everything it knows is
+inspectable with `curl`, `sqlite3` and `jq`.
 
 ```
 charge point ──ws://host:9000/OCPP16/<id>──▶ [ocpp-rest] ──http://127.0.0.1:8080──▶ balancer / core / curl
-                                                  │
-                                             PostgreSQL schema `ocpp`
+                                              │      │
+                               ocpp-rest.sqlite3    wire/<id>/<date>.jsonl
 ```
 
 It is **tenant-unaware and site-unaware**: it knows charge points by OCPP id,
@@ -22,13 +23,15 @@ Built against what two real ChargeAmps boxes actually do (Aura fw 155, Dawn fw
 as "underlag §n"), not against the specification. v0.1 of
 this code ran against both boxes on 2026-08-26; v0.2 adds persistence,
 admission, authorization, TTLs and the safety net, and has so far only been
-exercised against the simulator and recorded traffic. See "Status" at the end.
+exercised against the simulator and recorded traffic; v0.3 moves storage to
+SQLite and adds `--sim` mode. See "Status" at the end.
 
 ## Run
 
-Requires Python ≥ 3.12, [`uv`](https://docs.astral.sh/uv/), and PostgreSQL
-with a database you can reach (default `postgresql:///cpms`, peer auth). The
-schema `ocpp` is created and migrated at startup.
+Requires Python ≥ 3.12 and [`uv`](https://docs.astral.sh/uv/), nothing else.
+The SQLite file (`DATABASE_PATH`, default `./ocpp-rest.sqlite3`) and the wire
+log directory (`WIRE_LOG_DIR`, default `./wire`) are created and migrated at
+startup.
 
 ```bash
 cd ocpp-rest
@@ -54,11 +57,21 @@ curl -s -X POST localhost:8080/chargers/SIM-1/connectors/1/stop
 verdicts, event tail, start/stop/limit buttons) for debugging. Copy
 `.env.example` to `.env` for configuration.
 
+To develop a consumer without any box or simulator of your own, run the
+gateway in sim mode (see "Sim mode" below):
+
+```bash
+uv run ocpp-rest --sim examples/sim.yaml
+curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/plug -d '{"max_amps":16,"phases":3}'
+```
+
 ## Configuration
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DATABASE_URL` | `postgresql:///cpms` | psycopg conninfo; schema `ocpp` is created/migrated at startup |
+| `DATABASE_PATH` | `./ocpp-rest.sqlite3` | the SQLite file (WAL mode); created and migrated at startup. `DATABASE_URL` from v0.2 is ignored with a warning |
+| `WIRE_LOG_DIR` | `./wire` | raw OCPP traffic, `<dir>/<chargepoint>/<YYYY-MM-DD>.jsonl` (UTC date) |
+| `OCPP_REST_SIM` | – | path to a scenario file; same as `--sim` (see "Sim mode") |
 | `OCPP_HOST` / `OCPP_PORTS` | `0.0.0.0` / `9000` | websocket listeners, comma-separated ports (Auras 9000 via tunnel, Dawn 8011 via 4G in the lab) |
 | `REST_HOST` / `REST_PORT` | `127.0.0.1` / `8080` | REST API + event log + status page |
 | `OCPP_REST_API_KEY` | – | bearer token required on every REST path except `/health` and `/`. Unset ⇒ no auth, warning at startup |
@@ -69,15 +82,15 @@ verdicts, event tail, start/stop/limit buttons) for debugging. Copy
 | `DEFAULT_AMPS` / `DEFAULT_PHASES` | `6` / `3` | limit issued when no desired limit exists |
 | `DEFAULT_LIMIT_TTL_S` | `300` | TTL of a `PUT …/limit` without `ttl_s` (`ttl_s: 0` = never expires) |
 | `SAFETY_NET` | `on` | `off` ⇒ single-period Relative TxProfiles (v0.1 behaviour) |
-| `SAFETY_WINDOW_S` | `600` | first period of the dead-man schedule |
+| `SAFETY_WINDOW_S` | `900` | first period of the dead-man schedule |
 | `SAFETY_FALLBACK_AMPS` / `SAFETY_FALLBACK_PHASES` | `6` / `1` | second period, forever |
-| `REFRESH_INTERVAL_S` | `120` | re-issue every active profile this often; must be `< SAFETY_WINDOW_S` |
+| `REFRESH_INTERVAL_S` | `600` | re-issue an active profile when it is this old; must be `< SAFETY_WINDOW_S` (checked every quarter of it) |
 | `DIVERGENCE_SAMPLES` | `3` | consecutive `under`/`phase_mismatch` samples before the one re-send, and again before `limit_divergence` |
 | `HEARTBEAT_INTERVAL_S` | `60` | sent in `BootNotification.conf`; `responsive` = last message younger than 2× this |
 | `CALL_TIMEOUT` | `60` | seconds to wait for a box to answer a call |
 | `CAPABILITIES_DELAY_S` | `5` | read `GetConfiguration` this long after a connect without `BootNotification` |
 | `EXPIRY_CHECK_INTERVAL_S` | `5` | TTL sweep interval |
-| `WIRE_LOG_RETENTION_DAYS` | `90` | `ocpp.wire_log` rows older than this are deleted hourly |
+| `WIRE_LOG_RETENTION_DAYS` | `90` | wire log day files older than this are deleted hourly |
 | `REMOTE_START_GRACE_S` | `120` | an `id_tag` used in a REST start is auto-accepted this long |
 | `LOG_LEVEL` | `INFO` | |
 
@@ -99,7 +112,7 @@ request: `X-Caller` (recorded in `command` events) and `Idempotency-Key`
 | DELETE | `/chargers/{id}` | forget the box; a live connection is closed. In `open` mode it is re-admitted unclaimed the next time it connects; in `closed` mode it gets 404 |
 | POST | `/chargers/{id}/connectors/{n}/start` | `{id_tag?, amps?, phases?, ttl_s?}` → `RemoteStartTransaction`. `amps` is stored as the desired limit. `id_tag` defaults to `OCPP-REST` and is auto-accepted for `REMOTE_START_GRACE_S` |
 | POST | `/chargers/{id}/connectors/{n}/stop` | `RemoteStopTransaction` on the active transaction; 409 if none |
-| PUT | `/chargers/{id}/connectors/{n}/limit` | `{amps, phases, ttl_s?, reason?, set_by?}` — `amps` 0 (pause) or 6–32 (float ok), `phases` 1\|3. Applied now if a transaction runs, else at the next start. Idempotent |
+| PUT | `/chargers/{id}/connectors/{n}/limit` | `{amps, phases, ttl_s?, reason?, set_by?}` — `amps` 0 (pause) or 6–32 (float ok), `phases` 1\|3. Applied now if a transaction runs, else at the next start. Idempotent: the same amps/phases as already issued renews the TTL without re-sending the profile (`note` says so) |
 | DELETE | `/chargers/{id}/connectors/{n}/limit` | drop the desired limit → default applies (issued immediately if a transaction runs) |
 | POST | `/chargers/{id}/connectors/{n}/unlock` | `UnlockConnector` (untested on hardware) |
 | POST | `/chargers/{id}/ocpp/{Action}` | raw call, body = kwargs of `ocpp.v16.call.{Action}` in snake_case. The debugging tool from the lab |
@@ -110,7 +123,7 @@ request: `X-Caller` (recorded in `command` events) and `Idempotency-Key`
 | GET | `/authorizations` | list |
 | GET | `/events?since={seq}&limit={n}` | `seq > since`, ascending, default 500, max 5000; `?chargepoint_id=`, `?event=` filters. Response `{events, latest_seq}` |
 | GET | `/events/{seq}` | one event |
-| GET | `/wire?chargepoint_id=&since_ts=&limit=` | raw wire log, both directions, for support |
+| GET | `/wire?chargepoint_id=&since_ts=&limit=` | raw wire log, both directions, for support: `{wire: [{ts, chargepoint_id, direction, message}]}`, oldest first, read from the files |
 
 ```bash
 curl -H "Authorization: Bearer $OCPP_REST_API_KEY" -X PUT localhost:8080/chargers/SIM-AURA-6 \
@@ -171,8 +184,8 @@ path. A `StartTransaction` with a rejected tag is still recorded
 
 ## Event log
 
-`ocpp.events(seq, ts, chargepoint_id, connector_id, transaction_id, event, data)`,
-append-only, `seq` strictly increasing. Every `data` field listed is always
+`events(seq, ts, chargepoint_id, connector_id, transaction_id, event, data)`,
+append-only, `seq` strictly increasing and gap-free (one writer). Every `data` field listed is always
 present (`null` when unknown).
 
 | event | data |
@@ -195,8 +208,60 @@ present (`null` when unknown).
 | `error` | `{where, message}` — failed handshake auth, failed `GetConfiguration`, connector error codes |
 
 Consumers poll `GET /events?since=<cursor>` and are idempotent on `seq`.
-`refresh` `limit_sent` events arrive every `REFRESH_INTERVAL_S` per active
-session; filter on `reason` if you only want changes.
+`refresh` `limit_sent` events arrive about every `REFRESH_INTERVAL_S` per active
+session; filter on `reason` if you only want changes. A limit that did not
+change is not sent and produces no `limit_sent`.
+
+## Sim mode
+
+`ocpp-rest --sim scenario.yaml` (or `OCPP_REST_SIM=scenario.yaml`) runs the
+scenario's simulated boxes inside the gateway process, so a consumer such as
+LeanCPMS can be built and run without hardware and without starting
+simulators of its own. Each box is a `ocpp_rest/simbox.py` instance that
+connects over loopback to the gateway's own OCPP listener: admission,
+learning, profiles, verification and the event log are the same code that
+serves real boxes, and every quirk the simulator encodes (6 A without a
+profile, reconnect without `BootNotification`, the dead-man schedule, …)
+stays in force. The consumer sees only REST and the event log.
+
+```yaml
+boxes:
+  - id: SIM-AURA-1          # required, must start with SIM-
+    connectors: 2           # default 2
+  - id: SIM-DAWN-1
+    connectors: 1
+    model: DAWN
+    max_stack_level: 32
+    skip_boot_on_reconnect: true
+    auth_key: secret        # optional: the box sends Basic Auth; claim it with the same auth_key
+```
+
+Optional keys per box: `connectors`, `auth_key`, `vendor`, `model`,
+`firmware`, `meter_interval` (s, default 5), `skip_boot_on_reconnect`,
+`max_stack_level`, `reconnect_delay` (s, default 3); unknown keys are an
+error. There is no time acceleration: the simulator, the TTLs and the safety
+net all run on the wall clock. `examples/sim.yaml` has three boxes.
+
+The boxes connect on their own and are admitted unclaimed like real ones
+(`GET /chargers?claimed=false`); claim them and push tags as usual. They are
+exempt from `OCPP_NEW_IDS_PER_IP_PER_HOUR`, since they all come from
+127.0.0.1. Use a separate `DATABASE_PATH` for sim mode so simulated boxes
+never mix with real ones. These driver endpoints exist **only in sim mode**
+(404 otherwise) and use the same bearer token:
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/sim` | `{boxes: [state]}` — each box's simulator state: `cp_id`, `connected`, `link`, `profiles`, `connectors: {"1": {status, tx_id, plugged, car, energy_wh, session_wh, effective, currents}}`, … |
+| GET | `/sim/{id}` | one box's state |
+| POST | `/sim/{id}/connectors/{n}/plug` | `{id_tag?, max_amps?, phases?, full_after_wh?}` — a car is plugged in (status `Preparing`). With `id_tag` it is an RFID swipe: `Authorize` + `StartTransaction`; without, start it with `POST /chargers/{id}/connectors/{n}/start`. The car fields set what the car takes (default 32 A, 3 phases); `full_after_wh` ramps the current down after that many Wh. Returns the connector state |
+| POST | `/sim/{id}/connectors/{n}/unplug` | the driver leaves: `StopTransaction(EVDisconnected)` if a session runs, then `Available` |
+| POST | `/sim/{id}/connectors/{n}/car` | `{max_amps?, phases?, full_after_wh?}` — change the car mid-session (`full_after_wh: 0` = full now, `null` = never) |
+| POST | `/sim/{id}/drop-link` | `{mode?}` — `silent` (default): TCP stays open, the box goes mute, as real 4G loss looks; `close`: the socket closes and the box stays away |
+| POST | `/sim/{id}/restore-link` | the box talks again (reconnects after `close`) |
+
+This deviates from the wording of architecture §5 ("no websocket
+involved"): the websocket is there, but internal to the process. It is the
+smallest way to keep sim and hardware behaviour identical.
 
 ## What it does on its own
 
@@ -219,8 +284,8 @@ All of this follows from the lab results, not from the spec.
   from `MeterValues` (`session_learned`); a connector reporting `Available`
   closes what we believed was running (`session_end`, `inferred: true`); a
   `StopTransaction` for a transaction nobody here has seen is recorded with
-  an unknown connector. State is keyed on charge point id in Postgres, never
-  on the websocket.
+  an unknown connector. State is keyed on charge point id in the database,
+  never on the websocket.
 - **Verification** on every `MeterValues`: verdicts `ok / over / under /
   phase_mismatch / pending / no_limit`. `under` or `phase_mismatch` for
   `DIVERGENCE_SAMPLES` samples ⇒ the profile is re-sent once; if the verdict
@@ -235,7 +300,14 @@ All of this follows from the lab results, not from the spec.
 - **One outstanding OCPP call per charge point**; calls queue.
 - **Capabilities are read, not configured:** `GetConfiguration` at boot, and
   5 s after a connect without `BootNotification` (Dawn reconnects that way).
-- **Raw wire log** of every message, both directions, in `ocpp.wire_log`.
+- **A profile is sent only when it changes.** Every `SetChargingProfile`
+  makes an Aura (fw 155) flap Charging ↔ SuspendedEVSE for ~6 s (lab,
+  2026-09-02: ~25 % of the energy lost), so a `PUT …/limit`, `DELETE …/limit`
+  or TTL expiry that leaves amps, phases, stack level and safety window as
+  issued (and last `Accepted`) sends nothing. The safety-net refresh and the
+  divergence re-send are the only re-sends of an unchanged profile.
+- **Raw wire log** of every message, both directions, in
+  `WIRE_LOG_DIR/<chargepoint>/<date>.jsonl`, the replay fixtures' format.
 
 ## The safety net (dead-man schedule) — unverified on hardware
 
@@ -249,13 +321,21 @@ With `SAFETY_NET=on` every issued TxProfile is therefore:
   "startSchedule": "<now>", "chargingRateUnit": "A",
   "chargingSchedulePeriod": [
     {"startPeriod": 0,   "limit": 16, "numberPhases": 3},
-    {"startPeriod": 600, "limit": 6,  "numberPhases": 1}]}
+    {"startPeriod": 900, "limit": 6,  "numberPhases": 1}]}
 ```
 
-ocpp-rest re-issues every active profile every `REFRESH_INTERVAL_S` (120 s),
-restarting the window, so the fallback never triggers while it is alive. If
-ocpp-rest dies, every car drops to 6 A single-phase within ten minutes with
-nobody alive to order it. The refresh deliberately skips boxes that are not
+ocpp-rest re-issues an active profile when it is `REFRESH_INTERVAL_S` (600 s)
+old, restarting the window, so the fallback never triggers while it is
+alive. If ocpp-rest dies, every car drops to 6 A single-phase within fifteen
+minutes with nobody alive to order it.
+
+The defaults were 600/120 s until v0.3. Each re-send costs a ~6 s flap on
+Aura, so a refresh every two minutes spent ~5 % of the charging time
+flapping; 900/600 s re-sends a quarter as often. The price is five more
+minutes at the last limit if the gateway dies. The 300 s between refresh
+and window cover a refresh that times out (`CALL_TIMEOUT`, 60 s) and its
+retry one check (150 s) later. A profile sent recently, for a limit change,
+is not refreshed again until it is due. The refresh deliberately skips boxes that are not
 `responsive` (a call to a box that lost its 4G link only times out), so a box
 that is unreachable for longer than the window falls back too — the balancer
 should count an unresponsive box at its issued limit only until then. `Absolute` with `startSchedule = now` is required:
@@ -266,7 +346,7 @@ last refresh.
 current and phases on Aura and Dawn, survives server death, and the same
 profile id replaces. **What has not:** that the boxes honour a two-period
 `Absolute` TxProfile on a running transaction, how they treat `startSchedule`
-against their own clock, and that re-issuing the same id every two minutes
+against their own clock, and that re-issuing the same id every ten minutes
 is harmless over hours (`MaxChargingProfilesInstalled` is 24 on Aura; the id is
 reused, but this is exactly the kind of thing a box misreports). The simulator
 implements the intended semantics, so the tests prove the gateway's side
@@ -274,25 +354,35 @@ only. **Verify on one box before relying on it** (underlag §7.1 is the lab
 plan); until then, `SAFETY_NET=off` gives the v0.1 profiles that are known
 to work, and the balancer's TTL is the only automatic fallback.
 
-## Database
+## Database and files
 
-Schema `ocpp`, migrated from `ocpp_rest/migrations/*.sql` at startup,
-versions recorded in `ocpp.schema_version`. Tables:
+One SQLite file (`DATABASE_PATH`), WAL mode, `synchronous=FULL`, migrated
+from `ocpp_rest/migrations/*.sql` at startup, versions recorded in
+`schema_version`. One process, one writer: every statement runs on one
+dedicated thread, off the event loop. Timestamps are ISO 8601 text in UTC,
+booleans 0/1, JSON columns are text. Tables:
 
 `chargepoints` (admission, claim, last boot/capabilities, first/last seen,
 remote address), `connectors` (last `StatusNotification` per connector, so an
 offline box still lists them), `transaction_counter`, `transactions`,
-`desired_limits`, `issued_limits`, `authorizations`, `events`, `wire_log`. `ocpp.transactions` and `ocpp.events` are documented cross-service
-reads; everything else is internal.
+`desired_limits`, `issued_limits`, `authorizations`, `events`. Consumers read
+through HTTP, never the file; the tables are internal.
 
-```sql
-select id, remote_address, first_seen_at, boot->>'charge_point_model' from ocpp.chargepoints where not claimed;
-select seq, ts, chargepoint_id, connector_id, transaction_id, event,
-       data - 'raw' from ocpp.events order by seq desc limit 20;
-select * from ocpp.transactions where stopped_at is null;
-select ts, direction, left(message, 120) from ocpp.wire_log
- where chargepoint_id = 'SIM-AURA-6' order by id desc limit 50;
+```bash
+sqlite3 ocpp-rest.sqlite3 "select id, remote_address, first_seen_at, boot->>'charge_point_model' from chargepoints where not claimed"
+sqlite3 ocpp-rest.sqlite3 "select seq, ts, chargepoint_id, event, json_remove(data, '$.raw') from events order by seq desc limit 20"
+sqlite3 ocpp-rest.sqlite3 "select * from transactions where stopped_at is null"
+tail -n 50 wire/SIM-AURA-6/$(date -u +%F).jsonl | jq -c '[.ts, .dir, .msg[0:120]]'
 ```
+
+Back up by copying the file while the gateway is stopped, with
+`sqlite3 ocpp-rest.sqlite3 ".backup copy.sqlite3"` while it runs, or
+continuously with litestream. The wire log is debugging data, not state.
+
+Postgres support was dropped in v0.3 rather than kept optional: one
+storage path to test and operate, and ocpp-rest's needs (one process, one
+writer, mostly appends) are exactly SQLite's (architecture §4.3). The
+v0.2 Postgres schema is not migrated.
 
 ## Deployment
 
@@ -343,7 +433,7 @@ afterwards. A public endpoint runs `open` by default; the two limits keep
 strangers to a bounded list of unclaimed rows, and `OCPP_ADMISSION=closed` is
 there if you want none at all.
 Systemd or pm2 (`ecosystem.config.js`) keeps it running; the process is
-stateless apart from Postgres. Every restart costs the Auras ~3 minutes of
+stateless apart from its SQLite file. Every restart costs the Auras ~3 minutes of
 reconnect backoff, so deploy rarely.
 
 ## What the hardware taught us (carried over from v0.1)
@@ -382,20 +472,23 @@ reconnect backoff, so deploy rarely.
 ## Testing
 
 ```bash
-uv run pytest            # ~1 min; needs postgresql:///cpms_test, nothing else
+uv run pytest            # ~30 s; needs nothing but uv
 ```
 
-The suite drops and recreates the `ocpp` schema in `cpms_test`, starts the
-gateway in-process on random ports, and drives it with `tools/simbox.py` over
-real websockets and HTTP. It covers remote start with automatic TxProfile,
+Every test gets its own SQLite file and wire log directory under pytest's
+`tmp_path`. The suite starts the gateway in-process on random ports and
+drives it with the simulator over real websockets and HTTP. It covers remote start with automatic TxProfile,
 limit changes and pause, TTL expiry, learned transactions and id persistence,
 the safety-net fallback (simulator drops to the second period when nobody
 refreshes) and the refresh loop keeping it open, Basic Auth accept/reject,
 open admission (observe, claim, delete, the two spam limits, offline snapshot
 with connectors) and closed-mode rejection, authorization Accepted/Invalid/Expired/scope,
 call serialisation, silent-link liveness and superseding connections,
-reconnect without `BootNotification`, divergence re-send and event, event
-paging and the wire log.
+reconnect without `BootNotification`, divergence re-send and event, an
+unchanged limit not being re-sent, the refresh leaving recent profiles alone,
+event paging and the wire log, the SQLite store (types, gap-free sequence
+across a restart), and sim mode (scenario parsing, plug/unplug/car/drop-link
+driving a session end to end).
 
 `tests/test_replay.py` feeds recorded traffic from `tests/fixtures/` through
 the message router with a fake connection: the 2026-08-26 wire log (fake boxes
@@ -406,8 +499,9 @@ re-send → `ok` recovery, Dawn's single-phase switch on L1).
 
 ### The simulator
 
-`tools/simbox.py` is an importable, N-connector ChargeAmps-like box with all
-the quirks above plus a control API (`SIMBOX_CTL_PORT`, default 9100):
+`ocpp_rest/simbox.py` (run it as `uv run python tools/simbox.py SIM-1
+ws://127.0.0.1:9000/OCPP16`) is an importable, N-connector ChargeAmps-like
+box with all the quirks above plus a control API (`SIMBOX_CTL_PORT`, default 9100):
 `POST /plug {connector, id_tag?}`, `POST /unplug`, `POST /car {connector,
 max_amps, phases, full_after_wh}`, `POST /drop-link {mode: silent|close}`,
 `POST /restore-link`, `GET /state`. Env: `SIMBOX_CONNECTORS`,
@@ -424,7 +518,7 @@ internet through the port forward):
 
 ```bash
 cd ocpp-rest && uv sync
-DATABASE_URL=postgresql:///cpms OCPP_PORTS=9000,8011 REST_PORT=8080 \
+DATABASE_PATH=./ocpp-rest.sqlite3 OCPP_PORTS=9000,8011 REST_PORT=8080 \
   OCPP_REST_API_KEY=… SAFETY_NET=off uv run ocpp-rest
 ```
 
@@ -440,7 +534,9 @@ DATABASE_URL=postgresql:///cpms OCPP_PORTS=9000,8011 REST_PORT=8080 \
    {"id_tag":"LABB","amps":16,"phases":3,"ttl_s":0}`. Watch `limit_sent`,
    then `meter_values` and the verdict in `GET /chargers/{id}`.
 4. Change the limit and the phases; watch `limit_verification`. Try
-   `{"amps":0}` — the pause is untested on hardware (underlag §7.2).
+   `{"amps":0}` — the pause is untested on hardware (underlag §7.2). Repeat
+   a `PUT` with the same values: no `limit_sent` should follow, and the
+   session should not flap to `SuspendedEVSE`.
 5. Only then `SAFETY_NET=on` with a short window (`SAFETY_WINDOW_S=180
    REFRESH_INTERVAL_S=60`), a running session, and the energy meter as the
    independent witness: stop ocpp-rest and watch whether the car drops to
@@ -455,21 +551,25 @@ whether a profile exists.
 
 ```
 ocpp_rest/
-  main.py         entrypoint, logging, signals
-  app.py          Service: DB + REST + one websocket listener per port; admission on the handshake
+  main.py         entrypoint, --sim, logging, signals
+  app.py          Service: DB + REST + one websocket listener per port (+ sim boxes); admission on the handshake
   chargepoint.py  OCPP handlers; learns from traffic
   gateway.py      commands, TxProfile building, limits/TTL, verification, background loops, snapshots
   store.py        all SQL
-  db.py           psycopg pool, migration runner
+  db.py           SQLite on one worker thread, type conversion, migration runner
+  wirelog.py      wire log files: append, read for GET /wire, retention
   events.py       event catalogue and emitter
   verify.py       MeterValues parsing and verdicts
   auth.py         scrypt hashing, Basic/Bearer parsing
-  rest.py         aiohttp routes
+  rest.py         aiohttp routes (+ /sim in sim mode)
   config.py       Settings from env
-  migrations/     0001_initial.sql, 0002_open_admission.sql
-tools/simbox.py   simulated charge point (importable)
+  sim.py          --sim: scenario file, in-process simulated boxes
+  simbox.py       simulated charge point (importable)
+  migrations/     0001_initial.sql (SQLite)
+tools/simbox.py   command-line entry for the simulator
+examples/sim.yaml example scenario
 web/index.html    status page
-tests/            unit, end-to-end, replay (+ fixtures/)
+tests/            unit, store, end-to-end, replay (+ fixtures/), sim
 ```
 
 ## Status
@@ -480,7 +580,14 @@ and the recorded traffic, including the open-admission rewrite of §4.2
 verified pause, Basic Auth with a real `AuthorizationKey`, `UnlockConnector`,
 and long sessions. Known limits: `Idempotency-Key` is logged, not enforced;
 `GET /transactions/{id}` can be ambiguous for ids learned from two different
-boxes (use `?chargepoint_id=`); the wire log costs one insert per message.
+boxes (use `?chargepoint_id=`).
+
+v0.3 (2026-10-19): SQLite instead of Postgres (fresh schema, no migration
+of v0.2 data), the wire log as files, `--sim` mode, and a profile is sent
+only when it changes (defaults `SAFETY_WINDOW_S` 900, `REFRESH_INTERVAL_S`
+600). REST API and event-log shapes are unchanged; the `/sim` endpoints are
+new and exist only in sim mode. Still not run against hardware, including
+whether skipping unchanged profiles removes the Aura's flapping.
 
 License: not chosen yet. It is to be more permissive than LeanCPMS's
 AGPL (decided 2026-10-07). The repository stays private until the gateway
