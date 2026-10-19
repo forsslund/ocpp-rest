@@ -38,6 +38,10 @@ class Settings:
     # right wss:// address. "closed": a strict list (404 for unknown ids).
     admission: str = "open"
     max_unclaimed: int = 200            # total unclaimed rows before new unknowns get 429
+    # Reverse proxies (e.g. Apache terminating wss://) whose X-Forwarded-For we
+    # believe. Without this every box behind the proxy has the proxy's address,
+    # and the per-address limit below counts them all as one.
+    trusted_proxies: frozenset[str] = frozenset()
     new_ids_per_ip_per_hour: int = 10   # new ids from one remote address per hour
 
     # Dev convenience. Logged loudly at startup when on.
@@ -113,6 +117,7 @@ class Settings:
                 s.admission = "open" if _bool(e["OCPP_ACCEPT_UNKNOWN"]) else "closed"
         s.max_unclaimed = int(e.get("OCPP_MAX_UNCLAIMED", s.max_unclaimed))
         s.new_ids_per_ip_per_hour = int(e.get("OCPP_NEW_IDS_PER_IP_PER_HOUR", s.new_ids_per_ip_per_hour))
+        s.trusted_proxies = frozenset(a.strip() for a in e.get("TRUSTED_PROXIES", "").split(",") if a.strip())
         s.accept_all_tags = _bool(e.get("OCPP_ACCEPT_ALL_TAGS"), s.accept_all_tags)
         s.default_amps = float(e.get("DEFAULT_AMPS", s.default_amps))
         s.default_phases = int(e.get("DEFAULT_PHASES", s.default_phases))
