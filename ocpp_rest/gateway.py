@@ -21,6 +21,7 @@ from .events import Events
 from .store import Store
 from .util import now_utc
 from .verify import DIVERGENT_VERDICTS, verify
+from .wirelog import WireLog
 
 log = logging.getLogger("ocpp-rest.gw")
 
@@ -82,6 +83,7 @@ class Gateway:
         self.store = store
         self.clock = clock or now_utc          # replaceable for replay tests
         self.events = Events(store, self.now)
+        self.wire = WireLog(settings.wire_log_dir, settings.wire_log_retention_days)
         self.states: dict[str, CpState] = {}
         self.connections: dict[str, "ChargePoint"] = {}   # noqa: F821
         self._call_locks: dict[str, asyncio.Lock] = {}
@@ -693,10 +695,9 @@ class Gateway:
                 log.exception("%s loop failed", name)
 
     async def prune_wire_log(self) -> int:
-        before = self.now() - timedelta(days=self.settings.wire_log_retention_days)
-        n = await self.store.prune_wire(before)
+        n = await asyncio.to_thread(self.wire.prune, self.now())
         if n:
-            log.info("wire log: pruned %s rows older than %s days", n, self.settings.wire_log_retention_days)
+            log.info("wire log: deleted %s files older than %s days", n, self.settings.wire_log_retention_days)
         return n
 
     # --- snapshots for REST (§4.4) ------------------------------------------

@@ -89,9 +89,9 @@ class FakeConnection:
         pass
 
 
-def load_wire(name: str, cp_id: str) -> list[tuple[datetime, str]]:
+def load_wire(name: str | Path, cp_id: str) -> list[tuple[datetime, str]]:
     out = []
-    for line in (FIXTURES / name).read_text().splitlines():
+    for line in (FIXTURES / name).read_text().splitlines():     # an absolute Path wins over FIXTURES
         if not line.strip():
             continue
         r = json.loads(line)
@@ -261,8 +261,23 @@ async def test_fake6_three_server_restarts(gw):
     # the counter never goes backwards
     assert await gw.store.peek_next_transaction_id() == 5
     # wire log persisted both directions
-    wire = await gw.store.wire("FAKE-6", None, 5000)
+    wire = gw.wire.read("FAKE-6", None, 5000)
     assert {w["direction"] for w in wire} == {"in", "out"} and len(wire) > len(msgs)
+
+
+async def test_wire_log_files_have_the_fixture_format(gw):
+    msgs = load_wire("wire-20260826.jsonl", "FAKE-6")
+    await replay(gw, "FAKE-6", msgs)
+    # one file per box and UTC day, in the same line format as the fixtures...
+    day_file = Path(gw.settings.wire_log_dir) / "FAKE-6" / "2026-08-26.jsonl"
+    assert sorted(p.name for p in day_file.parent.iterdir()) == ["2026-08-26.jsonl"]
+    lines = [json.loads(line) for line in day_file.read_text().splitlines()]
+    assert all(set(r) == {"ts", "cp", "dir", "msg"} for r in lines)
+    assert {r["dir"] for r in lines} == {"in", "out"}
+    # ...so a recorded day replays like a fixture: the same calls, in order
+    again = load_wire(day_file, "FAKE-6")
+    assert [raw for _, raw in again] == [raw for _, raw in msgs]
+    assert [ts for ts, _ in again] == [ts for ts, _ in msgs]
 
 
 async def test_liveness_box_and_silent_box(gw):

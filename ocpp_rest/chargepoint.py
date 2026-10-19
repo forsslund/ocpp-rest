@@ -87,7 +87,7 @@ class ChargePoint(BaseChargePoint):
     async def route_message(self, raw_message):
         self.last_message_mono = time.monotonic()
         try:
-            await self.store.insert_wire(self.gw.now(), self.id, "in", raw_message)
+            self.gw.wire.append(self.gw.now(), self.id, "in", raw_message)
         except Exception as e:  # noqa: BLE001 -- the wire log must never stop traffic
             log.error("%s: wire log failed: %s", self.id, e)
         return await super().route_message(raw_message)
@@ -99,7 +99,7 @@ class ChargePoint(BaseChargePoint):
         # await inside send().
         result = await super()._send(message)
         try:
-            await self.store.insert_wire(self.gw.now(), self.id, "out", message)
+            self.gw.wire.append(self.gw.now(), self.id, "out", message)
         except Exception as e:  # noqa: BLE001
             log.error("%s: wire log failed: %s", self.id, e)
         return result

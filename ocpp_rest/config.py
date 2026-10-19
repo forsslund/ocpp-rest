@@ -70,6 +70,8 @@ class Settings:
     # 2026-08-26). Read capabilities anyway after this many seconds.
     capabilities_delay_s: float = 5.0
     expiry_check_interval_s: float = 5.0
+    # Raw OCPP traffic as files, wire/<chargepoint>/<date>.jsonl (§4.3).
+    wire_log_dir: str = "./wire"
     wire_log_retention_days: int = 90
     # An id_tag used in a REST start is auto-accepted for this long (§4.3).
     remote_start_grace_s: float = 120.0
@@ -114,6 +116,7 @@ class Settings:
         s.call_timeout_s = float(e.get("CALL_TIMEOUT", s.call_timeout_s))
         s.capabilities_delay_s = float(e.get("CAPABILITIES_DELAY_S", s.capabilities_delay_s))
         s.expiry_check_interval_s = float(e.get("EXPIRY_CHECK_INTERVAL_S", s.expiry_check_interval_s))
+        s.wire_log_dir = e.get("WIRE_LOG_DIR") or s.wire_log_dir
         s.wire_log_retention_days = int(e.get("WIRE_LOG_RETENTION_DAYS", s.wire_log_retention_days))
         s.remote_start_grace_s = float(e.get("REMOTE_START_GRACE_S", s.remote_start_grace_s))
         s.log_level = e.get("LOG_LEVEL", s.log_level)

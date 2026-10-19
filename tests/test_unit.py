@@ -135,3 +135,31 @@ def test_event_catalogue_matches_architecture():
                 "session_start", "session_learned", "session_end", "meter_values", "limit_sent",
                 "limit_verification", "limit_expired", "limit_divergence", "command", "error"}
     assert set(EVENT_FIELDS) == expected
+
+
+def test_wire_log_files_read_and_retention(tmp_path):
+    from ocpp_rest.wirelog import WireLog, dir_name
+
+    w = WireLog(str(tmp_path / "wire"), retention_days=2)
+    old = datetime(2026, 10, 10, 23, 59, 59, tzinfo=timezone.utc)
+    new = datetime(2026, 10, 19, 8, 0, 0, tzinfo=timezone.utc)
+    w.append(old, "SIM-1", "in", '[2,"a","Heartbeat",{}]')
+    w.append(new, "SIM-1", "out", '[3,"a",{}]')
+    w.append(new.replace(second=1), "SIM-2", "in", '[2,"b","Heartbeat",{}]')
+    assert (tmp_path / "wire" / "SIM-1" / "2026-10-10.jsonl").exists()
+    rows = w.read(None, None, 10)
+    assert [(r["chargepoint_id"], r["direction"]) for r in rows] == [("SIM-1", "in"), ("SIM-1", "out"), ("SIM-2", "in")]
+    assert rows[0]["ts"] == old and rows[1]["message"] == '[3,"a",{}]'
+    assert [r["chargepoint_id"] for r in w.read("SIM-2", None, 10)] == ["SIM-2"]
+    assert [r["ts"] for r in w.read(None, old, 10)] == [new, new.replace(second=1)]
+    assert len(w.read(None, None, 2)) == 2
+    # retention: whole day files older than WIRE_LOG_RETENTION_DAYS go
+    assert w.prune(new) == 1
+    assert not (tmp_path / "wire" / "SIM-1" / "2026-10-10.jsonl").exists()
+    assert len(w.read(None, None, 10)) == 2
+    # an id from an unknown box never escapes the directory
+    assert dir_name("../../etc") == "%2E%2E%2F%2E%2E%2Fetc" and dir_name("SIM-AURA-6") == "SIM-AURA-6"
+    w.append(new, "../evil", "in", "x")
+    assert not (tmp_path / "evil").exists()
+    assert [r["chargepoint_id"] for r in w.read("../evil", None, 10)] == ["../evil"]
+    assert w.read("NOBODY", None, 10) == [] and WireLog(str(tmp_path / "none"), 1).read(None, None, 5) == []

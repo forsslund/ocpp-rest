@@ -132,13 +132,5 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS events_cp_seq_idx ON events (chargepoint_id, seq);
 CREATE INDEX IF NOT EXISTS events_event_seq_idx ON events (event, seq);
 
--- Raw protocol traffic, both directions, as received/sent (PRD §3.2).
-CREATE TABLE IF NOT EXISTS wire_log (
-    id              INTEGER PRIMARY KEY,
-    ts              TEXT NOT NULL,
-    chargepoint_id  TEXT NOT NULL,
-    direction       TEXT NOT NULL CHECK (direction IN ('in', 'out')),
-    message         TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS wire_log_cp_ts_idx ON wire_log (chargepoint_id, ts);
-CREATE INDEX IF NOT EXISTS wire_log_ts_idx ON wire_log (ts);
+-- The raw wire log is not a table: it is files, wire/<chargepoint>/<date>.jsonl
+-- (architecture §4.3, ocpp_rest/wirelog.py).

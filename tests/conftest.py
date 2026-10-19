@@ -38,6 +38,7 @@ def db_path() -> str:
 def make_settings(**overrides) -> Settings:
     s = Settings(
         database_path=db_path(),
+        wire_log_dir=str(_test_dir / "wire"),
         ocpp_host="127.0.0.1", ocpp_ports=[0],
         rest_host="127.0.0.1", rest_port=0,
         heartbeat_interval_s=1,          # responsive threshold = 2 s
