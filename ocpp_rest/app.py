@@ -17,6 +17,7 @@ from .config import Settings
 from .db import Database
 from .gateway import Gateway
 from .rest import make_app
+from .sim import Sim, load_scenario
 from .store import Store
 
 log = logging.getLogger("ocpp-rest")
@@ -35,6 +36,12 @@ class Service:
         self.db = Database(settings.database_path)
         self.store = Store(self.db)
         self.gw = Gateway(settings, self.store)
+        self.sim = None
+        if settings.sim_scenario:
+            self.sim = Sim(load_scenario(settings.sim_scenario))
+            # All simulated boxes connect from 127.0.0.1; they must not
+            # use up the per-address budget for new ids.
+            self.gw.rate_limit_exempt = self.sim.ids
         self.runner: web.AppRunner | None = None
         self.servers = []
         self.rest_port: int | None = None
@@ -47,7 +54,7 @@ class Service:
         applied = await self.db.migrate()
         if applied:
             log.info("migrations applied: %s", ", ".join(applied))
-        self.runner = web.AppRunner(make_app(self.gw), access_log=None)
+        self.runner = web.AppRunner(make_app(self.gw, self.sim), access_log=None)
         await self.runner.setup()
         site = web.TCPSite(self.runner, self.settings.rest_host, self.settings.rest_port)
         await site.start()
@@ -66,8 +73,12 @@ class Service:
             log.info("OCPP listening on ws://%s:%s/OCPP16/<id>", self.settings.ocpp_host, actual)
         log.info("REST on http://%s:%s/", self.settings.rest_host, self.rest_port)
         await self.gw.start_background()
+        if self.sim is not None:
+            await self.sim.start(self.ocpp_url())
 
     async def stop(self) -> None:
+        if self.sim is not None:
+            await self.sim.stop()
         await self.gw.stop_background()
         for server in self.servers:
             server.close(close_connections=True)

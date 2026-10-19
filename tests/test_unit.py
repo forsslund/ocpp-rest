@@ -117,6 +117,12 @@ def test_settings_from_env_and_validation():
     assert s.default_limit_ttl_s == 120 and s.api_key is None
     assert Settings.from_env({}).admission == "open"
     assert Settings.from_env({}).database_path == "./ocpp-rest.sqlite3"
+    assert Settings.from_env({}).sim_scenario is None
+    assert Settings.from_env({"OCPP_REST_SIM": "s.yaml"}).sim_scenario == "s.yaml"
+    d = Settings.from_env({})
+    assert (d.safety_window_s, d.refresh_interval_s) == (900, 600.0) and d.wire_log_dir == "./wire"
+    from ocpp_rest.main import parse_args
+    assert parse_args(["--sim", "x.yaml"]).sim == "x.yaml" and parse_args([]).sim is None
     assert Settings.from_env({"DATABASE_PATH": "/var/lib/ocpp-rest/db.sqlite3"}).database_path == \
         "/var/lib/ocpp-rest/db.sqlite3"
     # the pre-release name still works: true -> open, false -> closed

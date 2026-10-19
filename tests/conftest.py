@@ -16,7 +16,7 @@ import pytest
 
 from ocpp_rest.app import Service
 from ocpp_rest.config import Settings
-from tools.simbox import SimBoxConfig, SimBoxRunner
+from ocpp_rest.simbox import SimBoxConfig, SimBoxRunner
 
 _test_dir: Path | None = None
 

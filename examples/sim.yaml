@@ -1,0 +1,14 @@
+# Scenario for `uv run ocpp-rest --sim examples/sim.yaml`: the gateway runs
+# these simulated boxes itself, over loopback to its own OCPP listener.
+# Drive them with POST /sim/{id}/connectors/{n}/plug etc. (README, "Sim mode").
+boxes:
+  - id: SIM-AURA-1           # ids must start with SIM-
+    connectors: 2            # an Aura: two outlets, stackLevel 7
+  - id: SIM-AURA-2
+    connectors: 2
+  - id: SIM-DAWN-1           # a Dawn: one outlet, reconnects without BootNotification
+    connectors: 1
+    model: DAWN
+    max_stack_level: 32
+    skip_boot_on_reconnect: true
+    meter_interval: 10

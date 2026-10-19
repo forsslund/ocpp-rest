@@ -84,6 +84,9 @@ class Settings:
     # An id_tag used in a REST start is auto-accepted for this long (§4.3).
     remote_start_grace_s: float = 120.0
 
+    # --sim scenario.yaml / OCPP_REST_SIM: run simulated boxes in-process.
+    sim_scenario: str | None = None
+
     log_level: str = "INFO"
 
     @classmethod
@@ -127,6 +130,7 @@ class Settings:
         s.wire_log_dir = e.get("WIRE_LOG_DIR") or s.wire_log_dir
         s.wire_log_retention_days = int(e.get("WIRE_LOG_RETENTION_DAYS", s.wire_log_retention_days))
         s.remote_start_grace_s = float(e.get("REMOTE_START_GRACE_S", s.remote_start_grace_s))
+        s.sim_scenario = e.get("OCPP_REST_SIM") or None
         s.log_level = e.get("LOG_LEVEL", s.log_level)
         s.validate()
         return s
