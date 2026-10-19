@@ -319,26 +319,3 @@ class Store:
 
     async def get_event(self, seq: int) -> dict | None:
         return await self.db.fetchone("SELECT * FROM events WHERE seq = ?", (seq,))
-
-    # --- wire log -----------------------------------------------------------
-
-    async def insert_wire(self, ts: datetime, cp_id: str, direction: str, message: str) -> None:
-        await self.db.execute(
-            "INSERT INTO wire_log (ts, chargepoint_id, direction, message) VALUES (?, ?, ?, ?)",
-            (ts, cp_id, direction, message))
-
-    async def wire(self, cp_id: str | None, since_ts: datetime | None, limit: int) -> list[dict]:
-        sql = "SELECT * FROM wire_log WHERE 1"
-        params: list = []
-        if cp_id:
-            sql += " AND chargepoint_id = ?"
-            params.append(cp_id)
-        if since_ts:
-            sql += " AND ts > ?"
-            params.append(since_ts)
-        sql += " ORDER BY id LIMIT ?"
-        params.append(limit)
-        return await self.db.fetch(sql, params)
-
-    async def prune_wire(self, before: datetime) -> int:
-        return await self.db.execute("DELETE FROM wire_log WHERE ts < ?", (before,))

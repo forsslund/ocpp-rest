@@ -4,6 +4,7 @@ is 502 with the box's error text.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -222,8 +223,8 @@ def make_app(gw: Gateway) -> web.Application:
             since_ts = parse_ts(request.query["since_ts"].strip().replace(" ", "+"))
             if since_ts is None:
                 raise GatewayError("since_ts must be ISO 8601")
-        rows = await gw.store.wire(request.query.get("chargepoint_id") or None, since_ts,
-                                   int_query(request, "limit", 500, 1, 5000))
+        rows = await asyncio.to_thread(gw.wire.read, request.query.get("chargepoint_id") or None,
+                                       since_ts, int_query(request, "limit", 500, 1, 5000))
         return respond({"wire": rows})
 
     r = app.router
