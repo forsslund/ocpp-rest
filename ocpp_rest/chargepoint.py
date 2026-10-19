@@ -7,7 +7,7 @@ the only thing that reveals a running transaction is the transactionId in
 MeterValues (underlag §6.2, §6.10).
 
 Everything that must survive a reconnect lives in the gateway's per-id
-`CpState` and in Postgres, never on this object.
+`CpState` and in the database, never on this object.
 """
 from __future__ import annotations
 

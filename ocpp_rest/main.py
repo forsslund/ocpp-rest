@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 import sys
 
@@ -26,6 +27,7 @@ def configure_logging(level: str) -> None:
 
 
 def startup_warnings(settings: Settings) -> None:
+    log.info("database %s", os.path.abspath(settings.database_path))
     if not settings.api_key:
         log.warning("OCPP_REST_API_KEY is unset -- the REST API accepts every caller")
     if settings.admission == "open":

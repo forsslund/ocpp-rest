@@ -36,7 +36,7 @@ from ocpp_rest.gateway import Gateway
 from ocpp_rest.store import Store
 from ocpp_rest.util import parse_ts
 
-from .conftest import TEST_DB, make_settings
+from .conftest import make_settings
 
 FIXTURES = Path(__file__).parent / "fixtures"
 AURA = "SIM-AURA-6"
@@ -153,10 +153,11 @@ def synthetic(ts: str, action: str, payload: dict) -> tuple[datetime, str]:
 
 @pytest.fixture
 async def gw():
-    db = Database(TEST_DB)
+    settings = make_settings(accept_all_tags=True)            # the lab CSMS accepted every tag
+    db = Database(settings.database_path)
     await db.open()
     await db.migrate()
-    g = Gateway(make_settings(accept_all_tags=True), Store(db))   # the lab CSMS accepted every tag
+    g = Gateway(settings, Store(db))
     yield g
     await g.stop_background()
     await db.close()

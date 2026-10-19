@@ -1,56 +1,43 @@
 """Test plumbing.
 
-Tests run against the local `cpms_test` database (override with
-OCPP_TEST_DATABASE_URL). The `ocpp` schema is dropped once per session and
-recreated by the service's own migration runner; tables are truncated before
-every test. Every server binds port 0 -- never the fixed dev ports.
+Every test gets its own SQLite file (and wire log directory) under pytest's
+tmp_path, so tests share nothing and need no database server. Every server
+binds port 0 -- never the fixed dev ports.
 """
 from __future__ import annotations
 
 import asyncio
 import inspect
-import os
 import time
+from pathlib import Path
 
 import aiohttp
-import psycopg
 import pytest
 
 from ocpp_rest.app import Service
 from ocpp_rest.config import Settings
 from tools.simbox import SimBoxConfig, SimBoxRunner
 
-TEST_DB = os.environ.get("OCPP_TEST_DATABASE_URL", "postgresql:///cpms_test")
-TABLES = ("chargepoints", "connectors", "transactions", "desired_limits", "issued_limits",
-          "authorizations", "events", "wire_log")
-
-
-@pytest.fixture(scope="session", autouse=True)
-def fresh_schema():
-    with psycopg.connect(TEST_DB, autocommit=True) as conn:
-        conn.execute("DROP SCHEMA IF EXISTS ocpp CASCADE")
-    yield
-
-
-def reset_tables() -> None:
-    with psycopg.connect(TEST_DB, autocommit=True) as conn:
-        exists = conn.execute(
-            "SELECT 1 FROM information_schema.tables WHERE table_schema = 'ocpp' AND table_name = 'events'"
-        ).fetchone()
-        if exists:
-            conn.execute("TRUNCATE " + ", ".join(f"ocpp.{t}" for t in TABLES) + " RESTART IDENTITY")
-            conn.execute("UPDATE ocpp.transaction_counter SET next_id = 1")
+_test_dir: Path | None = None
 
 
 @pytest.fixture(autouse=True)
-def clean_db():
-    reset_tables()
-    yield
+def isolated_dir(tmp_path) -> Path:
+    """Where this test's database lives; make_settings() points there."""
+    global _test_dir
+    _test_dir = tmp_path
+    yield tmp_path
+    _test_dir = None
+
+
+def db_path() -> str:
+    assert _test_dir is not None, "make_settings() outside a test"
+    return str(_test_dir / "ocpp-rest.sqlite3")
 
 
 def make_settings(**overrides) -> Settings:
     s = Settings(
-        database_url=TEST_DB,
+        database_path=db_path(),
         ocpp_host="127.0.0.1", ocpp_ports=[0],
         rest_host="127.0.0.1", rest_port=0,
         heartbeat_interval_s=1,          # responsive threshold = 2 s

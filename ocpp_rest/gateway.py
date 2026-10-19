@@ -751,7 +751,7 @@ class Gateway:
     async def charger_snapshot(self, row: dict) -> dict:
         cp_id = row["id"]
         cp = self.connections.get(cp_id)
-        # Hydrating pulls the last known connectors from Postgres, so an
+        # Hydrating pulls the last known connectors from the database, so an
         # offline box does not show connectors: [] (§4.4).
         st = await self.hydrate_state(cp_id)
         boot = (st.boot if st and st.boot else row.get("boot")) or None

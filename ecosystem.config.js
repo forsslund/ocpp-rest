@@ -12,7 +12,7 @@ module.exports = {
     args: "-m ocpp_rest",
     interpreter: "none",
     env: {
-      DATABASE_URL: "postgresql:///cpms",
+      DATABASE_PATH: __dirname + "/ocpp-rest.sqlite3",
       OCPP_PORTS: "9000,8011",   // Auras via the WireGuard tunnel, Dawn via 4G/port forward
       REST_HOST: "127.0.0.1",    // reach it through the reverse proxy or ssh -L
       REST_PORT: "8080",

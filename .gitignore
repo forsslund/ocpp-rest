@@ -6,3 +6,6 @@ __pycache__/
 state.json
 .state-*.json
 logs/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
