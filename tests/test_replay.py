@@ -224,7 +224,7 @@ async def test_fake6_three_server_restarts(gw):
     sent = ev["limit_sent"]
     assert [e["transaction_id"] for e in sent] == [1, 2, 3, 4]
     assert all(e["data"]["reason"] == "session_start" and e["data"]["stack_level"] == 7
-               and e["data"]["box_status"] == "Accepted" and e["data"]["safety_window_s"] == 600 for e in sent)
+               and e["data"]["box_status"] == "Accepted" and e["data"]["safety_window_s"] == 900 for e in sent)
     assert [e["data"]["profile_id"] for e in sent] == [101, 101, 102, 101]
     profiles = scp_calls(fake)
     assert [p["csChargingProfiles"]["transactionId"] for p in profiles] == [1, 2, 3, 4]

@@ -343,10 +343,19 @@ class Gateway:
         }
         return profile, window
 
-    async def apply_limit(self, cp_id: str, connector_id: int, reason: str = "") -> dict | None:
+    async def apply_limit(self, cp_id: str, connector_id: int, reason: str = "",
+                          force: bool = False) -> dict | None:
         """Send a TxProfile for the connector's running transaction with the
         desired limit (or the default). Record what was sent and what the box
-        said. Returns the issued row, or None if nothing could be sent."""
+        said. Returns the issued row, or None if nothing could be sent.
+
+        Unless `force`, nothing is sent when the box already runs exactly this
+        profile (same transaction, amps, phases, stack level and safety
+        window, and it answered Accepted); the issued row is returned with
+        `unchanged: True`. Every SetChargingProfile costs energy on Aura fw
+        155: the session flaps Charging <-> SuspendedEVSE for ~6 s (lab,
+        2026-09-02: ~25 % of the energy lost). Only the
+        safety-net refresh and the divergence re-send force a re-send."""
         lock = self._apply_locks.setdefault(cp_id, asyncio.Lock())
         async with lock:
             cp = self.connections.get(cp_id)
@@ -367,13 +376,20 @@ class Gateway:
             now = self.now()
             profile, window = self.build_tx_profile(
                 connector_id, tx["id"], amps, phases, st.max_stack_level(), st.max_periods(), now)
+            prev = await self.store.get_issued(cp_id, connector_id)
+            if (not force and prev is not None and prev["box_status"] == "Accepted"
+                    and prev["transaction_id"] == tx["id"] and float(prev["amps"]) == amps
+                    and int(prev["phases"]) == phases and prev["stack_level"] == profile["stackLevel"]
+                    and prev["safety_window_s"] == window):
+                log.info("%s: connector %s already runs %g A %s-phase (tx %s) [%s] -- not re-sent",
+                         cp_id, connector_id, amps, phases, tx["id"], reason)
+                return {**prev, "unchanged": True}
             try:
                 r = await self.call(cp, call.SetChargingProfile(
                     connector_id=connector_id, cs_charging_profiles=profile))
                 status = str(r.get("status"))
             except GatewayError as e:
                 status = f"error: {e}"
-            prev = await self.store.get_issued(cp_id, connector_id)
             changed = (prev is None or float(prev["amps"]) != amps or int(prev["phases"]) != phases
                        or prev["transaction_id"] != tx["id"])
             issued = await self.store.set_issued(
@@ -415,6 +431,8 @@ class Gateway:
         issued = await self.apply_limit(cp_id, connector_id, reason=reason or "rest")
         out["applied"] = issued is not None
         out["box_status"] = issued["box_status"] if issued else None
+        if issued and issued.get("unchanged"):
+            out["note"] = "the box already runs this limit -- not re-sent; the TTL is renewed"
         return out
 
     async def clear_limit(self, cp_id: str, connector_id: int) -> dict:
@@ -446,17 +464,33 @@ class Gateway:
                 await self.apply_limit(cp_id, connector_id, reason="limit_expired")
         return n
 
+    def refresh_tick_s(self) -> float:
+        """How often the refresh loop looks for profiles that are due."""
+        return self.settings.refresh_interval_s / 4
+
     async def refresh_profiles(self) -> int:
-        """Re-issue every active profile so the box's dead-man window never
-        runs out while we are alive (§4.1 guarantee 3). Boxes that are silent
+        """Re-issue active profiles so the box's dead-man window never runs
+        out while we are alive (§4.1 guarantee 3). This is the only periodic
+        re-send. A profile is due when it would be older than
+        REFRESH_INTERVAL_S at the next check, or when its last send was not
+        Accepted; one sent recently (a limit change) is left alone, so a
+        change is not followed by a needless refresh. Boxes that are silent
         are skipped -- they would only time out, and letting their schedule
         fall back is the point."""
+        now = self.now()
+        due_age = self.settings.refresh_interval_s - self.refresh_tick_s()
         jobs = []
         for tx in await self.store.active_transactions():
             cp = self.connections.get(tx["chargepoint_id"])
             if cp is None or not tx["connector_id"] or not cp.responsive:
                 continue
-            jobs.append(self.apply_limit(tx["chargepoint_id"], tx["connector_id"], reason="refresh"))
+            issued = await self.store.get_issued(tx["chargepoint_id"], tx["connector_id"])
+            if (issued is not None and issued["box_status"] == "Accepted"
+                    and issued["transaction_id"] == tx["id"]
+                    and (now - issued["sent_at"]).total_seconds() < due_age):
+                continue
+            jobs.append(self.apply_limit(tx["chargepoint_id"], tx["connector_id"], reason="refresh",
+                                         force=True))
         if jobs:
             await asyncio.gather(*jobs, return_exceptions=True)
         return len(jobs)
@@ -649,7 +683,8 @@ class Gateway:
                     vs.resends = 1
                     log.info("%s connector %s: %s for %s samples -- re-sending the profile once",
                              cp_id, connector_id, v["verdict"], self.settings.divergence_samples)
-                    self.spawn(self.apply_limit(cp_id, connector_id, reason="divergence_resend"),
+                    self.spawn(self.apply_limit(cp_id, connector_id, reason="divergence_resend",
+                                                force=True),
                                name=f"resend:{cp_id}:{connector_id}")
                 elif not vs.reported:
                     vs.reported = True
@@ -672,7 +707,7 @@ class Gateway:
             self._loop(self.expire_limits, s.expiry_check_interval_s, "expiry")))
         if s.safety_net and s.refresh_interval_s > 0:
             self._bg.append(asyncio.create_task(
-                self._loop(self.refresh_profiles, s.refresh_interval_s, "refresh")))
+                self._loop(self.refresh_profiles, self.refresh_tick_s(), "refresh")))
         self._bg.append(asyncio.create_task(self._loop(self.prune_wire_log, 3600, "wire_prune")))
 
     async def stop_background(self) -> None:

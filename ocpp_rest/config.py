@@ -55,11 +55,19 @@ class Settings:
 
     # Dead-man schedule (underlag §7.1, ARCHITECTURE §4.1 guarantee 3).
     # UNVERIFIED ON HARDWARE -- see README.
+    # Window and refresh were 600/120 s until 2026-10: every SetChargingProfile
+    # makes Aura fw 155 flap Charging <-> SuspendedEVSE for ~6 s (lab,
+    # 2026-09-02, ~25 % of the energy lost); a refresh every two minutes alone
+    # is ~5 % of the charging time spent flapping. 900/600 re-sends a quarter
+    # as often; the price is that a dead ocpp-rest leaves cars at their last
+    # limit for up to 15 minutes instead of 10. The 300 s margin covers a
+    # timed-out refresh (CALL_TIMEOUT 60 s) and its retry one tick (150 s)
+    # later.
     safety_net: bool = True
-    safety_window_s: int = 600
+    safety_window_s: int = 900
     safety_fallback_amps: float = 6.0
     safety_fallback_phases: int = 1
-    refresh_interval_s: float = 120.0
+    refresh_interval_s: float = 600.0
 
     # Verification loop (§4.1 guarantee 6).
     divergence_samples: int = 3
