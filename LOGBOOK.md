@@ -175,3 +175,28 @@ Slutsatser:
 
 Testsessionen (tagg `LABB`, 699 Wh, ingen betalning) finns i Kvartersels
 sessioner i LeanCPMS.
+
+## 2026-10-20 — skyddsnätet fungerar på hårdvara
+
+Testet som README:s steg 5 beskrivit sedan v0.2. SBG-6 uttag 2, Leafen på
+24 A 3-fas (drar 24,1 A på en fas), `SAFETY_WINDOW_S=180` och
+`REFRESH_INTERVAL_S=60` tillfälligt, balancern avstängd. Sista profilen
+(en refresh) skickades 10:29:20; ocpp-rest stoppades 10:29:25. Huvudmätarens
+L3 (där Leafen drar):
+
+| Tid (UTC) | L3 | |
+|---|---|---|
+| 10:29–10:32:19 | 39 A | Leafen 24 A + övriga 15 A |
+| 10:32:24 | 15 A | paus: boxen byter till andra perioden (1 fas) |
+| 10:32:39–10:38:49 | 21 A | Leafen 6 A |
+| 10:39:04 | 15 A | sessionen stoppad |
+
+Reservläget slog till inom mätarens 5 s-upplösning av exakt 180 s efter
+sista profilen, utan någon server, och bilen fortsatte ladda på 6 A.
+Boxen höll transaktionen genom avbrottet och anslöt själv när ocpp-rest
+startades igen (efter 3 min 40 s). Inställningarna är återställda
+(900/600 s); env-filen före testet ligger kvar som `ocpp-rest.env.bak-safety`.
+
+Därmed är skyddsnätet verifierat, inte bara de två delarna (profilen
+överlever, boxen tickar ett schema). Öppet: bilar som inte laddar på 6 A
+(`leancpms/docs/LATER.md`).

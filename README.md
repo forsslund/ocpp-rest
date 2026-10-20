@@ -323,7 +323,13 @@ All of this follows from the lab results, not from the spec.
 - **Raw wire log** of every message, both directions, in
   `WIRE_LOG_DIR/<chargepoint>/<date>.jsonl`, the replay fixtures' format.
 
-## The safety net (dead-man schedule) — unverified on hardware
+## The safety net (dead-man schedule) — verified on an Aura
+
+Verified 2026-10-20 on an Aura (fw 155) with a 1-phase car at 24 A,
+`SAFETY_WINDOW_S=180`: with ocpp-rest stopped, the station meter showed the
+car drop to 6 A exactly one window after the last profile (a ~10 s pause for
+the phase switch), stay there for six minutes, and keep charging; the box
+reconnected by itself when ocpp-rest came back (LOGBOOK).
 
 `TxDefaultProfile` is a no-op on our boxes, so the only protection the
 hardware offers against a dead ocpp-rest is that a profile *survives* us and
