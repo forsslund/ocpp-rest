@@ -33,6 +33,10 @@ it reproduces (underlag §1-§3, §8):
     Rejected (ASSUMPTION -- untested on hardware, underlag §7.4)
   * AuthorizeRemoteTxRequests: RemoteStartTransaction triggers Authorize
     before StartTransaction, as on Aura
+  * TriggerMessage(MeterValues) answers Accepted and then sends one
+    MeterValues (context Trigger) for the requested connector, or for all
+    of them without connectorId; it only reads, the energy register advances
+    with the periodic samples
 
 Extras for testing (SIMBOX_* env or SimBoxConfig):
 
@@ -127,6 +131,7 @@ class SimBoxConfig:
     max_profiles: int = 24
     max_stack_level: int = 7
     max_periods: int = 8
+    feature_profiles: str = "Core,FirmwareManagement,LocalAuthListManagement,RemoteTrigger,SmartCharging"
     get_configuration_max_keys: int = 3
     reconnect_delay: float = 3.0
     finishing_delay: float = 1.0
@@ -344,7 +349,7 @@ class SimBox(BaseChargePoint):
         keys = {
             "NumberOfConnectors": str(cfg.connectors),
             "GetConfigurationMaxKeys": str(cfg.get_configuration_max_keys),
-            "SupportedFeatureProfiles": "Core,FirmwareManagement,LocalAuthListManagement,RemoteTrigger,SmartCharging",
+            "SupportedFeatureProfiles": cfg.feature_profiles,
             "ChargeProfileMaxStackLevel": str(cfg.max_stack_level),
             "MaxChargingProfilesInstalled": str(cfg.max_profiles),
             "ChargingScheduleMaxPeriods": str(cfg.max_periods),
@@ -387,8 +392,20 @@ class SimBox(BaseChargePoint):
 
     @on(Action.trigger_message)
     async def on_trigger(self, requested_message, connector_id=None, **kw):
-        if requested_message == "MeterValues":
-            asyncio.create_task(self.runner.send_meter_values())
+        r = self.runner
+        r.triggers_received += 1
+        if requested_message != "MeterValues":
+            return call_result.TriggerMessage(status="NotImplemented")
+        if connector_id is not None and connector_id not in r.connectors:
+            return call_result.TriggerMessage(status="Rejected")
+
+        async def send():
+            await asyncio.sleep(0.05)          # the .conf goes first, as on the real box
+            try:
+                await r.send_meter_values(only=connector_id, trigger=True)
+            except Exception as e:  # noqa: BLE001
+                log.info("%s: triggered MeterValues failed: %s", self.cfg.cp_id, e)
+        asyncio.create_task(send())
         return call_result.TriggerMessage(status="Accepted")
 
     @on(Action.reset)
@@ -431,6 +448,7 @@ class SimBoxRunner:
         self.profiles_received = 0
         self.received_calls: list[str] = []
         self.meter_values_sent = 0
+        self.triggers_received = 0
 
     # --- lifecycle ----------------------------------------------------------
 
@@ -591,26 +609,33 @@ class SimBoxRunner:
                 a = 0.0
         return [a] * 3 if phases == 3 else [a, 0.0, 0.0]
 
-    async def send_meter_values(self) -> None:
+    async def send_meter_values(self, only: int | None = None, trigger: bool = False) -> None:
+        """One MeterValues per connector (or only connector `only`). A
+        periodic sample integrates the energy over the interval; a triggered
+        one only reads, so it never counts energy twice."""
         box = self.box
         if box is None:
             return
         now = utcnow()
+        ctx = "Trigger" if trigger else "Sample.Periodic"
         for c in list(self.connectors.values()):
+            if only is not None and c.n != only:
+                continue
             i = self.currents(c, now)
             c.last_currents = i
             power = sum(i) * 235.0
-            c.energy_wh += power * self.cfg.meter_interval / 3600
-            sv = [{"value": "34.2", "context": "Sample.Periodic", "measurand": "Temperature",
+            if not trigger:
+                c.energy_wh += power * self.cfg.meter_interval / 3600
+            sv = [{"value": "34.2", "context": ctx, "measurand": "Temperature",
                    "location": "Body", "unit": "Celsius"},
-                  {"value": str(int(c.energy_wh)), "context": "Sample.Periodic",
+                  {"value": str(int(c.energy_wh)), "context": ctx,
                    "measurand": "Energy.Active.Import.Register", "unit": "Wh"},
-                  {"value": f"{power:.2f}", "context": "Sample.Periodic",
+                  {"value": f"{power:.2f}", "context": ctx,
                    "measurand": "Power.Active.Import", "unit": "W"}]
             for ph, a in zip(("L1", "L2", "L3"), i):
-                sv.append({"value": f"{a:.3f}", "context": "Sample.Periodic",
+                sv.append({"value": f"{a:.3f}", "context": ctx,
                            "measurand": "Current.Import", "phase": ph, "unit": "A"})
-                sv.append({"value": "237.5", "context": "Sample.Periodic",
+                sv.append({"value": "237.5", "context": ctx,
                            "measurand": "Voltage", "phase": ph, "unit": "V"})
             kw = {"transaction_id": c.tx_id} if c.tx_id is not None else {}
             await box.call(call.MeterValues(
@@ -753,6 +778,7 @@ class SimBoxRunner:
             "profiles": [p.to_json() for p in self.profiles.values()],
             "profiles_received": self.profiles_received,
             "meter_values_sent": self.meter_values_sent,
+            "triggers_received": self.triggers_received,
             "received_calls": list(self.received_calls),
             "connectors": {str(n): self.connector_state(c) for n, c in self.connectors.items()},
         }

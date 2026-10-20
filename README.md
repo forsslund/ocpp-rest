@@ -86,6 +86,7 @@ curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/plug -d '{"max_amps":
 | `SAFETY_WINDOW_S` | `900` | first period of the dead-man schedule |
 | `SAFETY_FALLBACK_AMPS` / `SAFETY_FALLBACK_PHASES` | `6` / `1` | second period, forever |
 | `REFRESH_INTERVAL_S` | `600` | re-issue an active profile when it is this old; must be `< SAFETY_WINDOW_S` (checked every quarter of it) |
+| `METER_TRIGGER_DELAY_S` | `8` | after a changed limit is `Accepted` on a running transaction, send `TriggerMessage(MeterValues)` for that connector this many seconds later (the car has ramped by then); `0` = never. Only to boxes whose `SupportedFeatureProfiles` include `RemoteTrigger`; a refresh of an unchanged, already `Accepted` limit never triggers |
 | `DIVERGENCE_SAMPLES` | `3` | consecutive `under`/`phase_mismatch` samples before the one re-send, and again before `limit_divergence` |
 | `HEARTBEAT_INTERVAL_S` | `60` | sent in `BootNotification.conf`; `responsive` = last message younger than 2× this |
 | `CALL_TIMEOUT` | `60` | seconds to wait for a box to answer a call |
@@ -207,7 +208,7 @@ present (`null` when unknown).
 | `limit_verification` | `{old_verdict, verdict, detail, issued_amps, issued_phases, measured}` — on every verdict change (`pending` excluded) |
 | `limit_expired` | `{had_amps, had_phases, set_by, now_amps, now_phases}` |
 | `limit_divergence` | `{issued_amps, issued_phases, measured, verdict, resends}` |
-| `command` | `{action, args, result, caller}` — every REST-initiated OCPP call (start/stop/unlock/raw); limits are covered by `limit_sent` |
+| `command` | `{action, args, result, caller}` — every REST-initiated OCPP call (start/stop/unlock/raw), and the gateway's own `TriggerMessage` after a limit change (`caller: "ocpp-rest"`, with `connector_id` and `transaction_id`; a rejection or timeout shows in `result` and has no other effect); limits are covered by `limit_sent` |
 | `error` | `{where, message}` — failed handshake auth, failed `GetConfiguration`, connector error codes |
 
 Consumers poll `GET /events?since=<cursor>` and are idempotent on `seq`.
@@ -309,6 +310,16 @@ All of this follows from the lab results, not from the spec.
   or TTL expiry that leaves amps, phases, stack level and safety window as
   issued (and last `Accepted`) sends nothing. The safety-net refresh and the
   divergence re-send are the only re-sends of an unchanged profile.
+- **A fresh reading after a limit change.** The car follows a new limit
+  within seconds, but a box reports `MeterValues` only every
+  `MeterValueSampleInterval` (30 s on Aura). A balancer comparing a site
+  meter with the boxes' readings would count our own car's new current as
+  somebody else's load for that long (seen live on an Aura, 2026-10-20). So
+  `METER_TRIGGER_DELAY_S` (8 s) after a changed, `Accepted` limit the
+  gateway sends `TriggerMessage(MeterValues, connectorId)` — only to boxes
+  advertising `RemoteTrigger`, once after the last of a burst of changes,
+  never for a refresh. The reading arrives as an ordinary `meter_values`
+  event. Best effort: a failed trigger is only logged and recorded.
 - **Raw wire log** of every message, both directions, in
   `WIRE_LOG_DIR/<chargepoint>/<date>.jsonl`, the replay fixtures' format.
 
@@ -489,6 +500,8 @@ with connectors) and closed-mode rejection, authorization Accepted/Invalid/Expir
 call serialisation, silent-link liveness and superseding connections,
 reconnect without `BootNotification`, divergence re-send and event, an
 unchanged limit not being re-sent, the refresh leaving recent profiles alone,
+a `TriggerMessage(MeterValues)` after a changed limit (one per burst, none
+for refreshes, none without `RemoteTrigger` or with `METER_TRIGGER_DELAY_S=0`),
 event paging and the wire log, the SQLite store (types, gap-free sequence
 across a restart), and sim mode (scenario parsing, plug/unplug/car/drop-link
 driving a session end to end).
@@ -510,6 +523,9 @@ max_amps, phases, full_after_wh}`, `POST /drop-link {mode: silent|close}`,
 `POST /restore-link`, `GET /state`. Env: `SIMBOX_CONNECTORS`,
 `SIMBOX_AUTH_KEY`, `SIMBOX_SKIP_BOOT_ON_RECONNECT`, `SIMBOX_RESUME_TX`,
 `SIMBOX_METER_INTERVAL`, `SIMBOX_MAX_PROFILES`, `SIMBOX_MAX_STACK_LEVEL`.
+`TriggerMessage(MeterValues)` makes it send one `MeterValues` (context
+`Trigger`) for the requested connector; `SimBoxConfig.feature_profiles` sets
+`SupportedFeatureProfiles` (drop `RemoteTrigger` to model a box without it).
 Its `MaxChargingProfilesInstalled` behaviour (Rejected beyond the limit) is an
 assumption; the real boxes have not been driven to 24.
 

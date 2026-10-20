@@ -100,3 +100,42 @@ riktig box också hade fått 429.
 fram. Gatewayn svarar 426 på vanliga HTTP-anrop före admission (ingen rad,
 inget event), och tar boxens adress ur `X-Forwarded-For` när anropet kommer
 från en adress i `TRUSTED_PROXIES`. Tre nya tester, 52 totalt.
+
+## 2026-10-20 — färsk mätning efter en ny gräns (TriggerMessage)
+
+Sett live på en Aura: LeanCPMS-balanseraren jämför stationens huvudmätare
+med boxarnas egna strömmar. När gatewayn skickar en ny gräns (`limit_sent`)
+ändrar bilen sin ström inom några sekunder och huvudmätaren ser det direkt,
+men boxen rapporterar `MeterValues` bara var `MeterValueSampleInterval`
+(30 s på Auran). I upp till 30 s räknade balanseraren därför vår egen bils
+nya ström som någon annans last och sänkte den, så det pendlade (och Auran
+pausar ~7 s vid varje gränsändring, vilket gör det värre).
+
+Åtgärd: när en *ändrad* gräns har fått `Accepted` på en pågående
+transaktion skickar gatewayn `TriggerMessage(MeterValues, connectorId)`
+`METER_TRIGGER_DELAY_S` (standard 8 s, 0 = av) senare, så att bilen hunnit
+ändra sig. Bara till boxar som har `RemoteTrigger` i
+`SupportedFeatureProfiles`. Flera ändringar i rad ger en enda trigger efter
+den sista; en refresh av oförändrad gräns triggar aldrig. Triggern går
+aldrig i vägen för gränsen: avslag, fel och timeout loggas och syns som ett
+`command`-event (`caller: "ocpp-rest"`), inget mer. Mätningen boxen skickar
+går den vanliga vägen som `meter_values`. Simboxen svarar nu på triggern med
+en riktig `MeterValues` för den kontakten (context `Trigger`, utan att räkna
+energi två gånger) och kan konfigureras utan `RemoteTrigger`.
+
+Mätt: 56 tester gröna (`uv run pytest`), fyra nya: ändrad gräns ger
+trigger och färsk `meter_values` långt före boxens 30 s, oförändrad gräns
+och refresh ger ingen, ingen trigger utan `RemoteTrigger` eller med 0.
+Ingen riktig box och inte storboxen har rörts.
+
+Öppet:
+
+- **Behöver Jonas OK:** `command`-eventet beskrevs som "every
+  REST-initiated OCPP call"; nu kommer också gatewayns egen
+  `TriggerMessage` där, med `caller: "ocpp-rest"`. Det är en liten ändring
+  i händelseloggens kontrakt.
+- Om 8 s räcker på Auran (som pausar ~7 s vid gränsändring) måste ses på
+  hårdvara; kommer mätningen för tidigt visar den fortfarande gamla strömmen.
+- En triggad mätning räknas i verifieringen som vilken som helst. Kommer den
+  innan bilen ramp:at kan den ge `under`/`over` och räknas mot
+  `DIVERGENCE_SAMPLES` lite tidigare än förut.

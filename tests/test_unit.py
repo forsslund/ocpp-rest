@@ -9,7 +9,7 @@ from ocpp_rest.app import cp_id_from_path
 from ocpp_rest.auth import bearer_ok, hash_key, parse_basic_auth, verify_key
 from ocpp_rest.config import Settings
 from ocpp_rest.events import EVENT_FIELDS
-from ocpp_rest.gateway import Gateway, GatewayError
+from ocpp_rest.gateway import CpState, Gateway, GatewayError
 from ocpp_rest.verify import parse_meter_values, verify
 
 from .conftest import make_settings
@@ -121,6 +121,8 @@ def test_settings_from_env_and_validation():
     assert Settings.from_env({"OCPP_REST_SIM": "s.yaml"}).sim_scenario == "s.yaml"
     d = Settings.from_env({})
     assert (d.safety_window_s, d.refresh_interval_s) == (900, 600.0) and d.wire_log_dir == "./wire"
+    assert d.meter_trigger_delay_s == 8.0
+    assert Settings.from_env({"METER_TRIGGER_DELAY_S": "0"}).meter_trigger_delay_s == 0
     from ocpp_rest.main import parse_args
     assert parse_args(["--sim", "x.yaml"]).sim == "x.yaml" and parse_args([]).sim is None
     assert Settings.from_env({"DATABASE_PATH": "/var/lib/ocpp-rest/db.sqlite3"}).database_path == \
@@ -134,6 +136,15 @@ def test_settings_from_env_and_validation():
         Settings.from_env({"REFRESH_INTERVAL_S": "600", "SAFETY_WINDOW_S": "600"})
     with pytest.raises(ValueError):
         Settings.from_env({"DEFAULT_PHASES": "2"})
+
+
+def test_supported_feature_profiles():
+    st = CpState("SIM-1")
+    assert not st.supports("RemoteTrigger")                       # capabilities not read yet
+    st.capabilities = {"SupportedFeatureProfiles": "Core, FirmwareManagement,RemoteTrigger,SmartCharging"}
+    assert st.supports("RemoteTrigger") and st.supports("SmartCharging")
+    st.capabilities = {"SupportedFeatureProfiles": "Core,SmartCharging"}
+    assert not st.supports("RemoteTrigger")
 
 
 def test_event_catalogue_matches_architecture():

@@ -72,6 +72,12 @@ class CpState:
         n = self._cap_int("NumberOfConnectors", 0)
         return n or None
 
+    def supports(self, feature_profile: str) -> bool:
+        """SupportedFeatureProfiles from GetConfiguration, e.g.
+        "Core,FirmwareManagement,RemoteTrigger,SmartCharging". Unknown = no."""
+        raw = self.capabilities.get("SupportedFeatureProfiles") or ""
+        return feature_profile in {p.strip() for p in str(raw).split(",")}
+
 
 def _f(value):
     return None if value is None else float(value)
@@ -93,6 +99,7 @@ class Gateway:
         self._recent_tags: dict[str, float] = {}        # id_tag -> monotonic deadline
         self._new_ids: dict[str, deque[float]] = {}     # remote address -> monotonic admit times
         self._last_touch: dict[str, float] = {}
+        self._meter_triggers: dict[tuple[str, int], float] = {}   # (cp, connector) -> monotonic due time
         self.rate_limit_exempt: frozenset[str] = frozenset()   # --sim boxes (all from loopback)
         self.started_at = self.now()
 
@@ -407,7 +414,55 @@ class Gateway:
                 amps=amps, phases=phases, ttl_s=ttl_s, profile_id=profile["chargingProfileId"],
                 stack_level=profile["stackLevel"], box_status=status, reason=reason,
                 safety_window_s=window)
+            # The car's current moves now; the box's own reading of it may be
+            # MeterValueSampleInterval away. A refresh of an unchanged, already
+            # Accepted limit moves nothing and asks for nothing.
+            if status == "Accepted" and (changed or prev["box_status"] != "Accepted"):
+                self.schedule_meter_trigger(cp_id, connector_id)
             return issued
+
+    # --- fresh readings after a limit change --------------------------------
+
+    def schedule_meter_trigger(self, cp_id: str, connector_id: int) -> None:
+        """Ask the box for MeterValues METER_TRIGGER_DELAY_S from now. A
+        change while one is pending moves it, so a burst of changes gets one
+        trigger after the last of them."""
+        delay = self.settings.meter_trigger_delay_s
+        if delay <= 0 or not self.state_for(cp_id).supports("RemoteTrigger"):
+            return
+        key = (cp_id, connector_id)
+        pending = key in self._meter_triggers
+        self._meter_triggers[key] = time.monotonic() + delay
+        if not pending:
+            self.spawn(self._meter_trigger(cp_id, connector_id),
+                       name=f"meter_trigger:{cp_id}:{connector_id}")
+
+    async def _meter_trigger(self, cp_id: str, connector_id: int) -> None:
+        """Best effort and invisible to the limit path: a rejection, a
+        CALLERROR or a timeout is logged and recorded as a `command` event,
+        nothing more. The MeterValues it provokes take the normal route."""
+        key = (cp_id, connector_id)
+        try:
+            while (wait := self._meter_triggers[key] - time.monotonic()) > 0:
+                await asyncio.sleep(wait)
+        finally:
+            # From here on a new change schedules a trigger of its own.
+            self._meter_triggers.pop(key, None)
+        cp = self.connections.get(cp_id)
+        tx = await self.store.active_transaction(cp_id, connector_id)
+        if cp is None or tx is None:
+            return
+        args = {"requested_message": "MeterValues", "connector_id": connector_id}
+        try:
+            result = await self.call(cp, call.TriggerMessage(**args))
+        except GatewayError as e:
+            result = {"error": str(e), "status": e.status}
+        if result.get("status") != "Accepted":
+            log.warning("%s: TriggerMessage(MeterValues) connector %s -> %s",
+                        cp_id, connector_id, result)
+        await self.events.emit("command", cp_id, connector_id=connector_id, transaction_id=tx["id"],
+                               action="TriggerMessage", args=args, result=result,
+                               caller="ocpp-rest")
 
     async def set_limit(self, cp_id: str, connector_id: int, amps, phases, ttl_s=None,
                         reason: str | None = None, set_by: str = "rest") -> dict:
