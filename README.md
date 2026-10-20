@@ -86,7 +86,7 @@ curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/plug -d '{"max_amps":
 | `SAFETY_WINDOW_S` | `900` | first period of the dead-man schedule |
 | `SAFETY_FALLBACK_AMPS` / `SAFETY_FALLBACK_PHASES` | `6` / `1` | second period, forever |
 | `REFRESH_INTERVAL_S` | `600` | re-issue an active profile when it is this old; must be `< SAFETY_WINDOW_S` (checked every quarter of it) |
-| `METER_TRIGGER_DELAY_S` | `8` | after a changed limit is `Accepted` on a running transaction, send `TriggerMessage(MeterValues)` for that connector this many seconds later (the car has ramped by then); `0` = never. Only to boxes whose `SupportedFeatureProfiles` include `RemoteTrigger`; a refresh of an unchanged, already `Accepted` limit never triggers |
+| `METER_TRIGGER_DELAY_S` | `20` | after a changed limit is `Accepted` on a running transaction, send `TriggerMessage(MeterValues)` for that connector this many seconds later (the car has ramped by then); `0` = never. Only to boxes whose `SupportedFeatureProfiles` include `RemoteTrigger`; a refresh of an unchanged, already `Accepted` limit never triggers |
 | `DIVERGENCE_SAMPLES` | `3` | consecutive `under`/`phase_mismatch` samples before the one re-send, and again before `limit_divergence` |
 | `HEARTBEAT_INTERVAL_S` | `60` | sent in `BootNotification.conf`; `responsive` = last message younger than 2× this |
 | `CALL_TIMEOUT` | `60` | seconds to wait for a box to answer a call |
@@ -315,7 +315,7 @@ All of this follows from the lab results, not from the spec.
   `MeterValueSampleInterval` (30 s on Aura). A balancer comparing a site
   meter with the boxes' readings would count our own car's new current as
   somebody else's load for that long (seen live on an Aura, 2026-10-20). So
-  `METER_TRIGGER_DELAY_S` (8 s) after a changed, `Accepted` limit the
+  `METER_TRIGGER_DELAY_S` (20 s) after a changed, `Accepted` limit the
   gateway sends `TriggerMessage(MeterValues, connectorId)` — only to boxes
   advertising `RemoteTrigger`, once after the last of a burst of changes,
   never for a refresh. The reading arrives as an ordinary `meter_values`

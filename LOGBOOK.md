@@ -113,7 +113,7 @@ pausar ~7 s vid varje gränsändring, vilket gör det värre).
 
 Åtgärd: när en *ändrad* gräns har fått `Accepted` på en pågående
 transaktion skickar gatewayn `TriggerMessage(MeterValues, connectorId)`
-`METER_TRIGGER_DELAY_S` (standard 8 s, 0 = av) senare, så att bilen hunnit
+`METER_TRIGGER_DELAY_S` (standard 20 s, 0 = av) senare, så att bilen hunnit
 ändra sig. Bara till boxar som har `RemoteTrigger` i
 `SupportedFeatureProfiles`. Flera ändringar i rad ger en enda trigger efter
 den sista; en refresh av oförändrad gräns triggar aldrig. Triggern går
@@ -134,8 +134,9 @@ Ingen riktig box och inte storboxen har rörts.
   REST-initiated OCPP call"; nu kommer också gatewayns egen
   `TriggerMessage` där, med `caller: "ocpp-rest"`. Det är en liten ändring
   i händelseloggens kontrakt.
-- Om 8 s räcker på Auran (som pausar ~7 s vid gränsändring) måste ses på
-  hårdvara; kommer mätningen för tidigt visar den fortfarande gamla strömmen.
+- Standard 20 s, inte 8: Auran pausar ~7 s vid varje gränsändring och bilen
+  ramp:ar sedan upp, och en mätning mitt i pausen vore lika missvisande som
+  en gammal. Om 20 s räcker ska ses på hårdvara.
 - En triggad mätning räknas i verifieringen som vilken som helst. Kommer den
   innan bilen ramp:at kan den ge `under`/`over` och räknas mot
   `DIVERGENCE_SAMPLES` lite tidigare än förut.

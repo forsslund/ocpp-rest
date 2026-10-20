@@ -82,7 +82,9 @@ class Settings:
     # a balancer comparing the site meter with the boxes' own readings counts
     # our own car's new current as somebody else's load (seen live
     # 2026-10-20). Only boxes advertising the RemoteTrigger feature profile.
-    meter_trigger_delay_s: float = 8.0
+    # 20 s: an Aura pauses ~7 s on every limit change, then the car ramps; a
+    # reading taken during the pause would be as misleading as a stale one.
+    meter_trigger_delay_s: float = 20.0
 
     heartbeat_interval_s: int = 60
     call_timeout_s: float = 60.0
