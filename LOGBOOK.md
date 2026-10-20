@@ -140,3 +140,38 @@ Ingen riktig box och inte storboxen har rörts.
 - En triggad mätning räknas i verifieringen som vilken som helst. Kommer den
   innan bilen ramp:at kan den ge `under`/`over` och räknas mot
   `DIVERGENCE_SAMPLES` lite tidigare än förut.
+
+## 2026-10-20 — Aura (fw 155) och gränsändringar, uppmätt på SBG-6
+
+Manuell testserie via REST på SBG-6 uttag 2 med Jonas Leaf (enfasbil, max
+28,2 A), balancern avstängd, en minut per steg. Pauser = `SuspendedEVSE`
+~7 s; strömmen enligt boxens MeterValues.
+
+| Steg | Paus? | Bilen drog |
+|---|---|---|
+| start med 32 A 3-fas som första profil (önskad gräns satt före start) | nej | 28,2 A |
+| 32 → 16 → 32 A, 3-fas | nej | 15,9 / 28,2 A |
+| 32 → 6 → 32 A, 3-fas | nej | 5,95 / 28,2 A |
+| 3-fas → 1-fas 16 A | **ja** | 15,9 A |
+| 1-fas 16 → 24 A | **ja** | 24,0 A |
+| 1-fas → 3-fas 24 A | **ja** | 24,3 A |
+| 0 A (paus) | går till SuspendedEVSE och stannar | 0 A |
+| 0 → 32 A, 3-fas | laddar igen efter 2 s | 28,1 A |
+
+Slutsatser:
+
+- **Med 3-fasprofil pausar strömändringar inte**, åt något håll, inte heller
+  från 6 A. Pausen vid 6 → 32 A i dagens betalda sessioner kom när gränsen
+  ändrades sekunder efter start; startar sessionen direkt på rätt gräns
+  (LeanCPMS startgränser) blir det ingen.
+- **Med 1-fasprofil pausar varje ny profil**, liksom fasbyte åt båda hållen
+  och (tidigare i dag) en oförändrad omsändning. Enfasbilar behåller därför
+  sin 3-fasprofil (LeanCPMS PR #9).
+- **`amps: 0` fungerar som paus på Auran** (tidigare oprovat på hårdvara):
+  bilen går till SuspendedEVSE och kommer tillbaka på 2 s när gränsen höjs.
+- **TriggerMessage** besvaras direkt; boxens ordinarie MeterValues kommer var
+  30:e sekund (:15/:45), triggern efter 20 s landade här 1–2 s efter en
+  ordinarie, så nyttan beror på var i intervallet ändringen sker.
+
+Testsessionen (tagg `LABB`, 699 Wh, ingen betalning) finns i Kvartersels
+sessioner i LeanCPMS.
