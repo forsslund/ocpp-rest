@@ -43,7 +43,8 @@ is meant to be adopted more widely than the CPMS.
 
 ## Conventions
 
-Code, comments and commit messages in English; `LOGBOOK.md` in Swedish.
+Code, comments, commit messages, docs and `LOGBOOK.md` in English (the
+logbook from 2026-10-20; older entries stay in Swedish).
 After a substantial day's work, append a dated entry to `LOGBOOK.md`: what
 was done, what was measured, what it means, what is open.
 
