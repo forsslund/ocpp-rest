@@ -121,7 +121,7 @@ def test_settings_from_env_and_validation():
     assert Settings.from_env({"OCPP_REST_SIM": "s.yaml"}).sim_scenario == "s.yaml"
     d = Settings.from_env({})
     assert (d.safety_window_s, d.refresh_interval_s) == (900, 600.0) and d.wire_log_dir == "./wire"
-    assert d.meter_trigger_delay_s == 8.0
+    assert d.meter_trigger_delay_s == 20.0
     assert Settings.from_env({"METER_TRIGGER_DELAY_S": "0"}).meter_trigger_delay_s == 0
     from ocpp_rest.main import parse_args
     assert parse_args(["--sim", "x.yaml"]).sim == "x.yaml" and parse_args([]).sim is None
