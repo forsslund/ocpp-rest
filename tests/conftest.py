@@ -46,6 +46,7 @@ def make_settings(**overrides) -> Settings:
         capabilities_delay_s=0.3,
         expiry_check_interval_s=0.2,
         refresh_interval_s=0,            # refresh loop off unless a test turns it on
+        meter_trigger_delay_s=0,         # no TriggerMessage after limits unless a test turns it on
     )
     for k, v in overrides.items():
         if not hasattr(s, k):

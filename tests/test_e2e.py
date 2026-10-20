@@ -662,6 +662,94 @@ async def test_divergence_resend_then_event(service, api, simbox):
     assert any(v["old_verdict"] == "ok" and v["verdict"] == "under" for v in ver)
 
 
+# --- fresh readings after a limit change -----------------------------------
+
+def triggers(events):
+    return [e for e in events if e["data"]["action"] == "TriggerMessage"]
+
+
+async def test_changed_limit_triggers_fresh_meter_values(service_factory, simbox_factory):
+    # A box sampling every 30 s (as Aura does): without the trigger the
+    # balancer would not see the new current for up to 30 s.
+    svc = await service_factory(meter_trigger_delay_s=0.5)
+    box = await simbox_factory(svc, cp_id="SIM-T", meter_interval=30)
+    api = await Api(svc.rest_url).open()
+    try:
+        tx = await start_and_wait(api, box, cp_id="SIM-T")
+        # the session_start profile is a change too: one trigger for it
+        await wait_for(lambda: box.triggers_received == 1, msg="trigger after session_start")
+        async def recorded():
+            return triggers(await api.events(event="command"))
+        first = await wait_for(recorded, msg="TriggerMessage command event")
+        assert len(first) == 1 and first[0]["connector_id"] == 1 and first[0]["transaction_id"] == tx
+        assert first[0]["data"] == {
+            "action": "TriggerMessage", "args": {"requested_message": "MeterValues", "connector_id": 1},
+            "result": {"status": "Accepted"}, "caller": "ocpp-rest"}
+        mark = (await api.events())[-1]["seq"]
+
+        # a burst of changes: one trigger, after the last one
+        for amps in (10, 12, 16):
+            st, r = await api.put("/chargers/SIM-T/connectors/1/limit", {"amps": amps, "phases": 3, "ttl_s": 0})
+            assert st == 200 and r["box_status"] == "Accepted"
+        last_sent = [e for e in await api.events(since=mark, event="limit_sent")][-1]
+        assert last_sent["data"]["amps"] == 16
+
+        async def fresh():
+            for e in await api.events(since=last_sent["seq"], event="meter_values", chargepoint_id="SIM-T"):
+                if e["connector_id"] == 1 and e["data"]["current"]["L1"] > 14:
+                    return e
+        mv = await wait_for(fresh, timeout=3, msg="triggered MeterValues showing 16 A")
+        assert 14.8 < mv["data"]["current"]["L1"] < 14.9                  # 16 A * 0.93
+        assert mv["transaction_id"] == tx and mv["data"]["raw"][0]["context"] == "Trigger"
+        cmd = triggers(await api.events(since=mark, event="command"))
+        assert len(cmd) == 1 and cmd[0]["seq"] < mv["seq"]
+        delay = (datetime.fromisoformat(cmd[0]["ts"]) - datetime.fromisoformat(last_sent["ts"])).total_seconds()
+        assert delay >= 0.5
+        await asyncio.sleep(0.8)
+        assert box.triggers_received == 2
+        assert box.meter_values_sent == 2                                # both triggered, no periodic yet
+        c1 = connector(await api.charger("SIM-T"), 1)
+        assert c1["verification"]["verdict"] == "ok" and c1["amps"]["L1"] > 14
+    finally:
+        await api.close()
+
+
+async def test_unchanged_limit_and_refresh_do_not_trigger(service_factory, simbox_factory):
+    svc = await service_factory(meter_trigger_delay_s=0.2, safety_window_s=3, refresh_interval_s=1)
+    box = await simbox_factory(svc, cp_id="SIM-U", meter_interval=30)
+    api = await Api(svc.rest_url).open()
+    try:
+        await start_and_wait(api, box, cp_id="SIM-U", amps=16, phases=3, ttl_s=0)
+        await wait_for(lambda: box.triggers_received == 1, msg="trigger after session_start")
+        st, r = await api.put("/chargers/SIM-U/connectors/1/limit", {"amps": 16, "phases": 3, "ttl_s": 0})
+        assert "not re-sent" in r["note"]
+        await asyncio.sleep(2.6)                                         # two or more refreshes
+        reasons = [e["data"]["reason"] for e in await api.events(event="limit_sent")]
+        assert reasons.count("refresh") >= 2
+        assert box.triggers_received == 1
+        assert len(triggers(await api.events(event="command"))) == 1
+    finally:
+        await api.close()
+
+
+async def test_no_trigger_without_remote_trigger_or_when_disabled(service_factory, simbox_factory):
+    for delay, profiles, cp_id in ((0.2, "Core,SmartCharging", "SIM-V"),     # box lacks RemoteTrigger
+                                   (0, None, "SIM-W")):                      # METER_TRIGGER_DELAY_S=0
+        svc = await service_factory(meter_trigger_delay_s=delay)
+        extra = {"feature_profiles": profiles} if profiles else {}
+        box = await simbox_factory(svc, cp_id=cp_id, meter_interval=30, **extra)
+        api = await Api(svc.rest_url).open()
+        try:
+            await start_and_wait(api, box, cp_id=cp_id)
+            st, r = await api.put(f"/chargers/{cp_id}/connectors/1/limit", {"amps": 16, "phases": 3, "ttl_s": 0})
+            assert st == 200 and r["box_status"] == "Accepted"
+            await asyncio.sleep(0.8)
+            assert box.triggers_received == 0 and box.meter_values_sent == 0
+            assert triggers(await api.events(event="command")) == []
+        finally:
+            await api.close()
+
+
 # --- event log and wire log -------------------------------------------------
 
 async def test_events_paging_and_wire_log(service, api, simbox):

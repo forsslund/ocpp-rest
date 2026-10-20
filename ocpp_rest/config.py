@@ -76,6 +76,16 @@ class Settings:
     # Verification loop (§4.1 guarantee 6).
     divergence_samples: int = 3
 
+    # After a changed limit is Accepted on a running transaction, ask the box
+    # for a fresh MeterValues (TriggerMessage) this many seconds later, once
+    # the car has ramped; 0 = never. Aura samples every 30 s, and in between
+    # a balancer comparing the site meter with the boxes' own readings counts
+    # our own car's new current as somebody else's load (seen live
+    # 2026-10-20). Only boxes advertising the RemoteTrigger feature profile.
+    # 20 s: an Aura pauses ~7 s on every limit change, then the car ramps; a
+    # reading taken during the pause would be as misleading as a stale one.
+    meter_trigger_delay_s: float = 20.0
+
     heartbeat_interval_s: int = 60
     call_timeout_s: float = 60.0
     # A box that merely reconnects sends no BootNotification (Dawn, verified
@@ -128,6 +138,7 @@ class Settings:
         s.safety_fallback_phases = int(e.get("SAFETY_FALLBACK_PHASES", s.safety_fallback_phases))
         s.refresh_interval_s = float(e.get("REFRESH_INTERVAL_S", s.refresh_interval_s))
         s.divergence_samples = int(e.get("DIVERGENCE_SAMPLES", s.divergence_samples))
+        s.meter_trigger_delay_s = float(e.get("METER_TRIGGER_DELAY_S", s.meter_trigger_delay_s))
         s.heartbeat_interval_s = int(e.get("HEARTBEAT_INTERVAL_S", s.heartbeat_interval_s))
         s.call_timeout_s = float(e.get("CALL_TIMEOUT", s.call_timeout_s))
         s.capabilities_delay_s = float(e.get("CAPABILITIES_DELAY_S", s.capabilities_delay_s))
