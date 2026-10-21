@@ -198,21 +198,26 @@ gateway's back locks out a box that has one. One key is pending at a time.
   (`change: "pending"`, `box_status` says what the box answered).
   Admission accepts it besides the old key (or, with no old key, any
   handshake). Aura closes the socket and reconnects with the key at once;
-  after `Accepted`, a box still on the old connection after
-  `AUTH_KEY_CLOSE_AFTER_S` is disconnected. The first handshake with the
-  new key makes it *the* key (`change: "active"`), required from then on.
-- Still pending after `AUTH_KEY_CONFIRM_S`, and the box is connected: it got
-  in without the key, so it did not take it. The key is dropped and the old
-  requirement stays (`change: "unused"`).
-- Still pending, and the box has been refused for `AUTH_KEY_CONFIRM_S`
-  (counted from the first refusal): it may have stored the key wrongly and
-  be locked out, so every key is dropped and it is admitted on its id alone
-  (`change: "released"`). Fail open and say so, rather than a dark station.
+  a box still on the old connection after `AUTH_KEY_CLOSE_AFTER_S` is
+  disconnected, so its next handshake shows which key it has. Not after
+  `RebootRequired`: that box uses the key after a reboot
+  (`POST …/ocpp/Reset`), and the key stays pending until then. The first
+  handshake with the new key makes it *the* key (`change: "active"`),
+  required from then on.
+- Still pending after `AUTH_KEY_CONFIRM_S`, and the box has connected since
+  the key was given, without it: it did not take it. The key is dropped
+  and the old requirement stays (`change: "unused"`).
+- Still pending, and the box has been refused again and again for
+  `AUTH_KEY_CONFIRM_S` (at least three times, the last within half of
+  it): it may have stored the key wrongly and be locked out, so every key
+  is dropped and it is admitted on its id alone (`change: "released"`). Fail open and say so, rather than a dark station.
   Until it gets a key again, anyone presenting its id is admitted — and a
   newer connection supersedes the box's own — so look at it, then rotate.
-- A box that is simply away (no refusals) keeps the key pending until it
-  is back: it may well hold it, and dropping the old key would let anyone
-  with its id in.
+- A box that is simply away keeps the key pending until it is back: it may
+  well hold it, and dropping the old key would let anyone with its id in.
+  A stray wrong handshake does not start the clock; someone who knows the
+  id and keeps knocking for ten minutes while the box is away with a key
+  pending does — narrow, and the `released` event says it happened.
 - `PUT {auth_key: null}` drops every key, pending or not, at any time: the
   manual way out.
 
@@ -283,7 +288,7 @@ boxes:
 
 Optional keys per box: `connectors`, `auth_key`, `authorization_key` (how
 the box takes a key over OCPP: `hex`, the default and Aura's way,
-`rejected`, `ignored` or `garbled`), `vendor`, `model`,
+`rejected`, `ignored`, `garbled` or `reboot`), `vendor`, `model`,
 `firmware`, `meter_interval` (s, default 5), `skip_boot_on_reconnect`,
 `max_stack_level`, `reconnect_delay` (s, default 3); unknown keys are an
 error. There is no time acceleration: the simulator, the TTLs and the safety
@@ -489,7 +494,7 @@ ocpp.example.com {
 ```
 
 Set `OCPP_REST_API_KEY`, and give every claimed charge point a key once it
-is connected over `wss://` (OCPP security profile 1: Basic Auth over TLS):
+is connected over `wss://` (Basic Auth over TLS, OCPP security profile 2):
 `POST /chargers/{id}/auth/rotate`, or `PUT {auth_key}` with the
 `AuthorizationKey` configured in the box. A box without a key is admitted on
 its id alone (profile 0) — fine while commissioning, not afterwards. Over

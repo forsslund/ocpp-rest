@@ -53,12 +53,16 @@ def new_auth_key() -> str:
 def redact_config(action: str, args: dict) -> dict:
     """ChangeConfiguration args with an AuthorizationKey value hidden, for
     events and logs."""
-    if action == "ChangeConfiguration" and isinstance(args, dict) and args.get("key") == "AuthorizationKey":
+    if action == "ChangeConfiguration" and isinstance(args, dict) and is_authorization_key(args.get("key")):
         return {**args, "value": REDACTED}
     return args
 
 
-_KEY_VALUE = re.compile(r'("key"\s*:\s*"AuthorizationKey"\s*,\s*"value"\s*:\s*")[^"]*(")')
+def is_authorization_key(key) -> bool:
+    return isinstance(key, str) and key.lower() == "authorizationkey"
+
+
+_KEY_VALUE = re.compile(r'("key"\s*:\s*"AuthorizationKey"\s*,\s*"value"\s*:\s*")[^"]*(")', re.IGNORECASE)
 
 
 class RedactAuthorizationKey(logging.Filter):
@@ -67,7 +71,7 @@ class RedactAuthorizationKey(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         msg = record.getMessage()
-        if "AuthorizationKey" in msg:
+        if "authorizationkey" in msg.lower():
             record.msg, record.args = _KEY_VALUE.sub(rf"\1{REDACTED}\2", msg), None
         return True
 

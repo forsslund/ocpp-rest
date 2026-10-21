@@ -122,7 +122,8 @@ class SimBoxConfig:
     # closed and the box reconnects with it; anything else Rejected.
     # "rejected" = never; "ignored" = Accepted, and nothing changes;
     # "garbled" = Accepted, then it reconnects with a wrong password (a box
-    # that stores the key wrongly: locked out until the gateway gives up).
+    # that stores the key wrongly: locked out until the gateway gives up);
+    # "reboot" = RebootRequired, and the key is used after the next Reset.
     authorization_key: str = "hex"
     skip_boot_on_reconnect: bool = False
     resume_tx: int | None = None
@@ -405,8 +406,11 @@ class SimBox(BaseChargePoint):
             password = bytes.fromhex(value).decode("utf-8")
         except ValueError:
             password = None
-        if mode not in ("hex", "garbled") or not password:
+        if mode not in ("hex", "garbled", "reboot") or not password:
             return call_result.ChangeConfiguration(status="Rejected")
+        if mode == "reboot":
+            self.runner.key_after_reboot = password
+            return call_result.ChangeConfiguration(status="RebootRequired")
         self.cfg.auth_key = password if mode == "hex" else password[::-1] + "?"
 
         async def reconnect():
@@ -478,6 +482,7 @@ class SimBoxRunner:
         self.received_calls: list[str] = []
         self.meter_values_sent = 0
         self.triggers_received = 0
+        self.key_after_reboot: str | None = None
 
     # --- lifecycle ----------------------------------------------------------
 
@@ -779,6 +784,8 @@ class SimBoxRunner:
     async def reboot(self) -> None:
         await asyncio.sleep(0.2)
         self.reboot_pending = True
+        if self.key_after_reboot is not None:
+            self.cfg.auth_key, self.key_after_reboot = self.key_after_reboot, None
         if self.box is not None:
             try:
                 await self.box._connection.close()

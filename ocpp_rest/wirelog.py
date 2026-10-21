@@ -41,7 +41,7 @@ def dir_name(cp_id: str) -> str:
 def redact(message: str) -> str:
     """A ChangeConfiguration of AuthorizationKey with its value hidden; every
     other message unchanged."""
-    if "AuthorizationKey" not in message:
+    if "authorizationkey" not in message.lower():
         return message
     try:
         msg = json.loads(message)
