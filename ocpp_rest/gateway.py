@@ -121,6 +121,7 @@ class Gateway:
         self._window_moved = asyncio.Event()     # wakes the expiry task: moved or closed
         # cp -> (monotonic time, old address, new address) of recent supersedes
         self._supersedes: dict[str, deque[tuple[float, str | None, str | None]]] = {}
+        self._register_locks: dict[str, asyncio.Lock] = {}
         self.started_at = self.now()
 
     # --- plumbing -----------------------------------------------------------
@@ -176,8 +177,10 @@ class Gateway:
     # --- admission (§4.2) ---------------------------------------------------
 
     async def admit(self, cp_id: str, remote_address, path: str,
-                    auth_header: str | None) -> tuple[int, str] | None:
+                    auth_header: str | None, result: dict | None = None) -> tuple[int, str] | None:
         """None = accept the handshake; else (http_status, text) to reject.
+        `result["key_ok"]` is set to whether the handshake presented a valid
+        key (the active one, or a pending one that now becomes active).
 
         Open by default (§4.2): an unknown id gets a row with claimed=false and
         is observed; somebody claims it later with PUT. The installer's only
@@ -202,15 +205,16 @@ class Gateway:
             # ids per remote address per hour (sliding window, in memory).
             if await self.store.count_unclaimed() >= self.settings.max_unclaimed:
                 return await refuse(429, "too many unclaimed charge points", "max_unclaimed")
-            if cp_id not in self.rate_limit_exempt and not self._new_id_allowed(remote_address):
-                return await refuse(429, "too many new charge points from this address", "rate_limited")
             via_window = self.settings.admission != "open"
             if via_window:
-                window = self._window if self.window_open() else None   # again, after the awaits
+                window = self._window if self.window_open() else None   # again, after the await
                 if window is None:
                     return await refuse(404, "unknown charge point", "closed")
-                window.admitted.append(cp_id)
+            if cp_id not in self.rate_limit_exempt and not self._new_id_allowed(remote_address):
+                return await refuse(429, "too many new charge points from this address", "rate_limited")
             row = await self.store.admit_unknown_chargepoint(cp_id, remote_address, self.now())
+            if via_window and row["allowed"] and cp_id not in window.admitted:
+                window.admitted.append(cp_id)
             log.info("%s: unknown charge point admitted unclaimed from %s%s -- claim it with "
                      "PUT /chargers/%s", cp_id, remote_address,
                      " (admission window)" if via_window else "", cp_id)
@@ -225,7 +229,8 @@ class Gateway:
                 if row is None:
                     return await refuse(404, "unknown charge point", "not_allowed")
                 pending, active = row["auth_key_pending_hash"], row["auth_key_hash"]
-                if creds is not None and pending and verify_key(creds[1], pending):
+                matched_pending = creds is not None and bool(pending) and verify_key(creds[1], pending)
+                if matched_pending:
                     # The box uses the key it was given: from now on it is the key.
                     if await self.store.activate_pending_auth_key(cp_id, pending, self.now()):
                         log.info("%s: connected with its new authorization key -- now required", cp_id)
@@ -240,6 +245,9 @@ class Gateway:
                                            message=f"basic auth failed from {remote_address}")
                     return 401, "authentication required"
                 self._key_refused.pop(cp_id, None)
+                if result is not None:
+                    # Past the check above, an active key was presented and verified.
+                    result["key_ok"] = bool(matched_pending or active)
             if creds is not None and creds[0] != cp_id:
                 # Profile 1 says username = charge point id; the password is
                 # what actually proves identity, so only warn.
@@ -264,6 +272,12 @@ class Gateway:
         return True
 
     async def register(self, cp) -> None:
+        # One registration per id at a time, so that a third connection racing
+        # in cannot interleave its writes and events with this one's.
+        async with self._register_locks.setdefault(cp.id, asyncio.Lock()):
+            await self._register(cp)
+
+    async def _register(self, cp) -> None:
         old = self.connections.get(cp.id)
         superseded = None
         if old is not None and old is not cp:
@@ -294,27 +308,30 @@ class Gateway:
         if superseded is not None:
             row = await self.store.get_chargepoint(cp.id)
             status = self.auth_key_json(row)["auth_key_status"] if row else "none"
-            await self.events.emit("superseded", cp.id, auth_key_status=status, **superseded)
+            await self.events.emit("superseded", cp.id, auth_key_status=status,
+                                   has_auth_key=bool(getattr(cp, "key_ok", False)), **superseded)
         await self.events.emit("connected", cp.id, remote_address=cp.remote_address)
 
     def _note_supersede(self, cp_id: str, old_address, new_address) -> tuple[int, int]:
         """Record a supersede; return (supersedes, returns) within
-        SUPERSEDE_WINDOW_S. A *return* is a supersede by an address that an
-        earlier supersede in the window pushed out: A->B then B->A. A box
-        whose 4G address changes (A->B, B->C) or whose socket went half-open
-        (A->A) makes none; two parties sharing the id make one per round."""
+        SUPERSEDE_WINDOW_S. A *return* is strict ping-pong: the new address
+        is the one the previous supersede pushed out (A->B, then B->A).
+        Supersedes within one address (a half-open socket, A->A) or with an
+        unknown address are skipped when looking for the previous one. A 4G
+        box rotating through addresses (A->B, B->C, C->A, A->B) makes none;
+        two parties sharing the id make one per round."""
         now = time.monotonic()
         hist = self._supersedes.setdefault(cp_id, deque())
         while hist and now - hist[0][0] > self.settings.supersede_window_s:
             hist.popleft()
         hist.append((now, old_address, new_address))
-        returns, pushed_out = 0, set()
+        returns, previous_old = 0, None
         for _, old, new in hist:
             if old == new or old is None or new is None:
                 continue
-            if new in pushed_out:
+            if new == previous_old:
                 returns += 1
-            pushed_out.add(old)
+            previous_old = old
         return len(hist), returns
 
     async def unregister(self, cp, reason) -> None:
@@ -908,6 +925,9 @@ class Gateway:
         now = self.now()
         until = now + timedelta(seconds=for_s)
         deadline = time.monotonic() + for_s
+        # The event first: if it cannot be written, the request fails and no
+        # window is open behind the error.
+        await self.events.emit("admission", None, change="opened", until=until, for_s=for_s, caller=caller)
         w = self._window
         if w is None:
             w = self._window = AdmissionWindow(now, until, deadline, for_s, caller)
@@ -918,25 +938,30 @@ class Gateway:
             self._window_task = self.spawn(self._window_expiry(), name="admission_window")
         log.warning("admission window OPEN until %s (%g s, by %s): unknown charge points are admitted",
                     until.isoformat(timespec="seconds"), for_s, caller)
-        await self.events.emit("admission", None, change="opened", until=until, for_s=for_s, caller=caller)
         return self.admission_json()
 
     async def close_admission(self, caller: str = "rest") -> dict:
-        """Close the window now. Idempotent: no window, no event."""
+        """Close the window now. Idempotent: no window, no event. The answer
+        adds `closed`: the window this call closed, or null."""
+        closed = None
         if self._window is not None:
             still_open = self.window_open()
-            await self._close_window("closed" if still_open else "expired", caller if still_open else None)
-        return self.admission_json()
+            w = await self._close_window("closed" if still_open else "expired", caller if still_open else None)
+            if w is not None and still_open:
+                closed = {"opened_at": w.opened_at, "until": w.until, "for_s": w.for_s,
+                          "admitted": list(w.admitted)}
+        return {**self.admission_json(), "closed": closed}
 
-    async def _close_window(self, change: str, caller: str | None = None) -> None:
+    async def _close_window(self, change: str, caller: str | None = None) -> AdmissionWindow | None:
         w, self._window = self._window, None
         if w is None:
-            return
+            return None
         self._window_moved.set()
         log.warning("admission window %s (by %s); admitted during it: %s", change, caller or "-",
                     ", ".join(w.admitted) or "none")
         await self.events.emit("admission", None, change=change, until=w.until, for_s=w.for_s,
                                caller=caller, admitted=list(w.admitted))
+        return w
 
     async def _window_expiry(self) -> None:
         """Closes the window at its deadline. One task at a time; it follows

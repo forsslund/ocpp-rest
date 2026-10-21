@@ -170,7 +170,7 @@ request: `X-Caller` (recorded in `command` events) and `Idempotency-Key`
 | GET | `/health` | `{ok, version, chargers_connected, db_ok, started_at}` — 503 when the database is unreachable |
 | GET | `/admission` | `{default, effective, window, window_max_s}` — `default` is `OCPP_ADMISSION`; `effective` is `open` in open mode or while a window is open, else `closed`; `window` is `null` or `{opened_at, until, for_s, remaining_s, caller, admitted}` (`admitted`: ids let in during it). See "Admission window" |
 | POST | `/admission/open` | `{for_s}` (required, seconds, `0 < for_s ≤ OCPP_ADMISSION_WINDOW_MAX_S`, else 400) — admit unknown ids as in open mode until then. Opening an open window moves its end (either way) and keeps its `admitted`. 409 in open mode. → same shape as `GET` |
-| POST | `/admission/close` | close the window now; idempotent (no window, no event). → same shape as `GET` |
+| POST | `/admission/close` | close the window now; idempotent (no window, no event). → same shape as `GET`, plus `closed`: the window this call closed (`{opened_at, until, for_s, admitted}`) or `null` |
 | GET | `/chargers` | every row of `ocpp.chargepoints` merged with live state (shape in ARCHITECTURE §4.4). `?claimed=false` lists the boxes that connected on their own and nobody has claimed yet |
 | GET | `/chargers/{id}` | one; 404 if unknown. Offline boxes keep `boot`, `remote_address`, `first_seen_at`, `last_seen_at` and the last known `connectors`. Key fields as in `auth/rotate`: `auth_key_status` is `none`, `pending` or `active` |
 | PUT | `/chargers/{id}` | `{name?, allowed?, auth_key?}` — upsert admission **and claim** (`claimed: true`, always). `auth_key` is scrypt-hashed, never returned (`has_auth_key`); `null` clears it and a pending key (always allowed); a key while one is pending is 409. `allowed:false` closes a live connection. Idempotent |
@@ -282,20 +282,30 @@ reconnect: two parties kicking each other out.
 Every supersede emits `superseded` with the old and new remote addresses
 (behind a proxy only if it is in `TRUSTED_PROXIES`; otherwise both are the
 proxy's address), how long the old connection had been silent, the box's
-`auth_key_status`, and two counts over the last `SUPERSEDE_WINDOW_S` (an
-hour): `recent`, the supersedes of this id, and `returns`, the supersedes by
-an address that an earlier one in the window pushed out (A→B, then B→A).
-`suspicious` is `returns ≥ SUPERSEDE_ALARM_RETURNS` (2), and is logged as
-a warning.
+`auth_key_status`, whether the new connection presented a valid key
+(`has_auth_key`), and two counts over the last `SUPERSEDE_WINDOW_S` (an
+hour): `recent`, the supersedes of this id, and `returns`, strict
+ping-pong: supersedes whose new address is the one the *previous*
+supersede pushed out (A→B, then B→A). Supersedes within one address (A→A)
+are skipped when finding the previous one. `suspicious` is
+`returns ≥ SUPERSEDE_ALARM_RETURNS` (2), and is logged as a warning.
 
 Why these numbers: a 4G box whose address changes makes A→B, later B→C —
-no returns. A half-open socket makes A→A — no return. A carrier that hands
-an old address back once makes one return, below the threshold. Two
-parties make one return per round: A→B, B→A (1), A→B (2) alarms on the
-third supersede. Aura reconnects within about three minutes, so an
-impostor that keeps trying is flagged within minutes; one that tries every
-twenty minutes still within the hour. The history is in memory and per id;
-a restart forgets it.
+no returns, and neither does one rotating through addresses and coming
+back to an old one (A→B, B→C, C→A, A→B). A half-open socket makes A→A — no
+return. A carrier that hands the previous address straight back once makes
+one return, below the threshold. Two parties make one return per round:
+R→X, X→R (1), R→X (2) alarms on the third supersede; an impostor that
+changes address every time (R→X1, X1→R, R→X2, X2→R) alarms on the fourth.
+Aura reconnects within about three minutes, so an impostor that keeps
+trying is flagged within minutes; one that tries every twenty minutes
+still within the hour. The history is in memory and per id; a restart
+forgets it.
+
+Limits: an impostor that strikes less often than once per
+`SUPERSEDE_WINDOW_S` never makes two returns inside the window and never
+alarms; each strike still shows as a `superseded` event (and in LeanCPMS
+as a superseded connection for a day).
 
 A box with an active key (Basic Auth) is already protected: a party without
 the key gets 401 and never supersedes it. The alarm fires regardless of
@@ -349,6 +359,20 @@ gateway's back locks out a box that has one. One key is pending at a time.
 - `PUT {auth_key: null}` drops every key, pending or not, at any time: the
   manual way out.
 
+Known limits (unchanged by design so far; the project lead decides):
+
+- While a box's *first* key is pending (it had no key before), the gateway
+  still admits a handshake without a key, since the box may not have taken
+  the key. Anyone presenting the box's id in that time gets in, and if they
+  are the one connected when the gateway settles the key, it is dropped as
+  `unused`: the box stays without a key until it is rotated again.
+- While a rotation is pending and the box is away, someone who presents the
+  box's id with wrong keys again and again for `AUTH_KEY_CONFIRM_S` makes
+  the gateway release every key (`released`, fail-open), after which the id
+  alone is enough.
+- Closed admission does not help against either: the box's id is known
+  (claimed), and the attacker only needs its serial number.
+
 ### Authorization
 
 `Authorize` and `StartTransaction` are answered from `ocpp.authorizations`:
@@ -371,7 +395,7 @@ present (`null` when unknown).
 | `boot` | `{vendor, model, firmware, serial, meter_type, capabilities}` — also after the capability read on a reconnect without `BootNotification` |
 | `disconnected` | `{reason}` |
 | `unknown_chargepoint` | `{remote_address, path, admitted, reason}` — a box we had no row for connected. `admitted: true` (row created unclaimed; `reason` is `null` in open mode, `"window"` during an admission window) or `false` with `reason` ∈ `closed, max_unclaimed, rate_limited, not_allowed, missing_id` |
-| `superseded` | `{old_remote_address, new_remote_address, old_connected_at, old_silence_s, auth_key_status, recent, returns, suspicious}` — a new connection for this id replaced a live one, which is closed (no `disconnected` follows for it); `connected` follows. `recent`: supersedes of this id within `SUPERSEDE_WINDOW_S`, this one included; `returns`: those made by an address an earlier one pushed out; `suspicious`: `returns ≥ SUPERSEDE_ALARM_RETURNS`, two parties using one id. `auth_key_status` (`none`, `pending`, `active`) is the box's at that moment: with `active` the new connection presented the key. See "Two parties with one id" |
+| `superseded` | `{old_remote_address, new_remote_address, old_connected_at, old_silence_s, auth_key_status, has_auth_key, recent, returns, suspicious}` — a new connection for this id replaced a live one, which is closed (no `disconnected` follows for it); `connected` follows. `recent`: supersedes of this id within `SUPERSEDE_WINDOW_S`, this one included; `returns`: those whose new address is the one the previous supersede pushed out (strict ping-pong); `suspicious`: `returns ≥ SUPERSEDE_ALARM_RETURNS`, two parties using one id. `auth_key_status` (`none`, `pending`, `active`) is the box's at that moment; `has_auth_key` is true when the new connection presented a valid key (the active one, or a pending one, which it thereby made active). See "Two parties with one id" |
 | `admission` | `{change, until, for_s, caller, admitted}` — the admission window, `chargepoint_id` null. `change` ∈ `opened` (also when an open window is moved; `until`, `for_s`, `caller` = `X-Caller`), `closed` (`POST /admission/close`; `caller`), `expired` (it ran out), `lost` (emitted at startup: the gateway stopped while it was open). `admitted`: ids admitted during the window (`closed`, `expired`), else `null` |
 | `status_change` | `{old_status, new_status, error_code, info, vendor_error_code}` — connector 0 is the box |
 | `authorize` | `{id_tag, result, source: "authorize"\|"start_transaction"}` |

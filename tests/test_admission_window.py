@@ -91,8 +91,9 @@ async def test_window_reopen_moves_the_end_and_close_is_idempotent(service_facto
         task = svc.gw._window_task
         st, a = await api.post("/admission/close", headers={"X-Caller": "cpms"})
         assert st == 200 and a["effective"] == "closed" and a["window"] is None
+        assert a["closed"]["for_s"] == 600 and a["closed"]["admitted"] == []
         st, a = await api.post("/admission/close")                                 # nothing open: no event
-        assert st == 200 and a["window"] is None
+        assert st == 200 and a["window"] is None and a["closed"] is None
         ev = await admission_events(api)
         assert [e["change"] for e in ev] == ["opened", "opened", "expired", "opened", "closed"]
         assert ev[4]["caller"] == "cpms" and ev[4]["admitted"] == [] and ev[4]["for_s"] == 600
@@ -126,6 +127,17 @@ async def test_a_window_opened_while_the_expiry_is_written_still_expires():
         assert gw._window is None
     finally:
         await gw.stop_background()
+
+
+async def test_no_window_when_the_opened_event_cannot_be_written():
+    class BrokenStore:
+        async def insert_event(self, *args):
+            raise OSError("disk full")
+
+    gw = Gateway(make_settings(admission="closed"), store=BrokenStore())
+    with pytest.raises(OSError):
+        await gw.open_admission(600)
+    assert gw._window is None and not gw.window_open() and gw._window_task is None
 
 
 async def test_window_in_open_mode_is_refused(service, api):
@@ -182,15 +194,30 @@ def test_supersede_returns(monkeypatch):
     assert note("SIM-4G", "B", "C") == (2, 0)
     assert note("SIM-4G", "C", "C") == (3, 0)
     assert note("SIM-4G", None, "D") == (4, 0)
-    # A carrier giving an old address back once: one return, below the default of two.
-    assert note("SIM-4G", "D", "A") == (5, 1)
-    # Two parties: every round after the first is a return.
-    assert note("SIM-PP", "A", "B") == (1, 0)
-    assert note("SIM-PP", "B", "A") == (2, 1)
-    assert note("SIM-PP", "A", "B") == (3, 2)
-    assert note("SIM-PP", "B", "A") == (4, 3)
+    # ... nor a box rotating through addresses and coming back to an old one.
+    assert note("SIM-ROT", "A", "B") == (1, 0)
+    assert note("SIM-ROT", "B", "C") == (2, 0)
+    assert note("SIM-ROT", "C", "A") == (3, 0)
+    assert note("SIM-ROT", "A", "B") == (4, 0)
+    # A carrier giving the previous address straight back once: one return, below the default of two.
+    assert note("SIM-BACK", "A", "B") == (1, 0)
+    assert note("SIM-BACK", "B", "A") == (2, 1)
+    # Two parties: every round after the first is a return; the third supersede alarms.
+    assert note("SIM-PP", "R", "X") == (1, 0)
+    assert note("SIM-PP", "X", "R") == (2, 1)
+    assert note("SIM-PP", "R", "X") == (3, 2)
+    assert note("SIM-PP", "X", "R") == (4, 3)
     # Outside the window the history is forgotten.
-    assert note("SIM-PP", "A", "B", dt=3601) == (1, 0)
+    assert note("SIM-PP", "R", "X", dt=3601) == (1, 0)
+    # An impostor that changes address each time still alarms, on the fourth.
+    assert note("SIM-IMP", "R", "X1") == (1, 0)
+    assert note("SIM-IMP", "X1", "R") == (2, 1)
+    assert note("SIM-IMP", "R", "X2") == (3, 1)
+    assert note("SIM-IMP", "X2", "R") == (4, 2)
+    # A half-open reconnect of one party in between does not break the chain.
+    assert note("SIM-HO", "R", "X") == (1, 0)
+    assert note("SIM-HO", "X", "X") == (2, 0)
+    assert note("SIM-HO", "X", "R") == (3, 1)
 
 
 async def _superseded(api: Api, cp_id: str) -> list[dict]:
@@ -210,7 +237,8 @@ async def test_one_address_change_is_not_suspicious(service_factory, simbox_fact
         d = ev["data"]
         assert d["old_remote_address"] == "198.51.100.1" and d["new_remote_address"] == "203.0.113.7"
         assert d["recent"] == 1 and d["returns"] == 0 and d["suspicious"] is False
-        assert d["auth_key_status"] == "none" and d["old_connected_at"] and d["old_silence_s"] >= 0
+        assert d["auth_key_status"] == "none" and d["has_auth_key"] is False
+        assert d["old_connected_at"] and d["old_silence_s"] >= 0
         assert (await api.charger("SIM-P"))["remote_address"] == "203.0.113.7"
     finally:
         await api.close()
@@ -257,7 +285,7 @@ async def test_a_box_with_a_key_is_protected_but_a_leaked_key_still_alarms(servi
         async def alarm():
             return [d for d in await _superseded(api, "SIM-K") if d["suspicious"]]
         hits = await wait_for(alarm, timeout=10, msg="a suspicious supersede with the key")
-        assert hits[0]["auth_key_status"] == "active"
+        assert hits[0]["auth_key_status"] == "active" and hits[0]["has_auth_key"] is True
     finally:
         await api.close()
 
@@ -291,3 +319,48 @@ def test_settings_validation(env, error):
     from ocpp_rest.config import Settings
     with pytest.raises(ValueError, match=error):
         Settings.from_env(env)
+
+
+async def test_racing_registrations_do_not_interleave():
+    """Three connections for one id at once: the stored address is the live one's, and each
+    connection's `superseded` and `connected` are written together."""
+    class SlowStore:
+        def __init__(self):
+            self.address, self.events = None, []
+
+        async def get_chargepoint(self, cp_id):
+            await asyncio.sleep(0.01)
+            return {"id": cp_id, "auth_key_hash": None, "auth_key_pending_hash": None}
+
+        async def list_connectors(self, cp_id):
+            return []
+
+        async def mark_connected(self, cp_id, address, now):
+            await asyncio.sleep(0.02)
+            self.address = address
+
+        async def insert_event(self, ts, cp_id, connector_id, transaction_id, event, data):
+            await asyncio.sleep(0.005)
+            self.events.append((event, data.get("new_remote_address") or data.get("remote_address")))
+            return len(self.events)
+
+    class Conn:
+        def __init__(self, address):
+            self.id, self.remote_address, self.key_ok, self.superseded = "SIM-R", address, False, False
+            self.connected_at = None
+
+        def silence(self):
+            return 0.0
+
+        async def close(self, reason):
+            pass
+
+    store = SlowStore()
+    gw = Gateway(make_settings(), store=store)
+    conns = [Conn(f"198.51.100.{n}") for n in (1, 2, 3)]
+    await asyncio.gather(*(gw.register(c) for c in conns))
+    await gw.drain()
+    assert gw.connections["SIM-R"] is conns[2] and store.address == "198.51.100.3"
+    assert store.events == [("connected", "198.51.100.1"),
+                            ("superseded", "198.51.100.2"), ("connected", "198.51.100.2"),
+                            ("superseded", "198.51.100.3"), ("connected", "198.51.100.3")]
