@@ -492,7 +492,8 @@ reconnect backoff, so deploy rarely.
   `ClockAlignedDataInterval=900` but rejects every value of
   `MeterValuesAlignedData` (`Energy.Active.Import.Register`, `.Interval`,
   `Current.Import`; `MeterValuesAlignedDataMaxLength` is 1), and sent nothing
-  at the quarter (2026-10-21, car plugged in, no transaction). Quarter-hour
+  at the quarter, with or without a running transaction (2026-10-21, Leaf on
+  SBG-6: samples at 09:14:49 and 09:15:19, nothing at 09:15:00). Quarter-hour
   energy comes from the 30 s samples. The interval is set back to 0.
 
 ## Testing
