@@ -58,8 +58,8 @@ rest is covered by the test suite against the simulator.
 
 **Security**
 
-- Charge points authenticate with HTTP Basic Auth *(verified on hardware)*;
-  behind a TLS-terminating proxy that is OCPP 1.6 security profile 2.
+- Charge points authenticate with HTTP Basic Auth over TLS behind a reverse
+  proxy: OCPP 1.6 security profile 2 *(verified on hardware)*.
 - Keys are generated here and given over OCPP (`ChangeConfiguration
   AuthorizationKey`); nobody sees one, only its scrypt hash is stored *(verified on hardware)*.
 - Rotation in one call, `POST /chargers/{id}/auth/rotate` (`cpms chargepoints
@@ -463,15 +463,15 @@ last refresh.
 
 **What has been verified:** a single-period `Relative` TxProfile controls
 current and phases on Aura and Dawn, survives server death, and the same
-profile id replaces. **What has not:** that the boxes honour a two-period
-`Absolute` TxProfile on a running transaction, how they treat `startSchedule`
-against their own clock, and that re-issuing the same id every ten minutes
-is harmless over hours (`MaxChargingProfilesInstalled` is 24 on Aura; the id is
-reused, but this is exactly the kind of thing a box misreports). The simulator
-implements the intended semantics, so the tests prove the gateway's side
-only. **Verify on one box before relying on it** (underlag §7.1 is the lab
-plan); until then, `SAFETY_NET=off` gives the v0.1 profiles that are known
-to work, and the balancer's TTL is the only automatic fallback.
+profile id replaces. On an Aura (fw 155, 2026-10-20, above) the box honoured
+the two-period `Absolute` TxProfile on a running transaction and fell back
+exactly one window after the last refresh, so its clock and `startSchedule`
+agreed. **What has not:** the two-period schedule on a Dawn, and that
+re-issuing the same id every ten minutes is harmless over hours
+(`MaxChargingProfilesInstalled` is 24 on Aura; the id is reused, but this is
+exactly the kind of thing a box misreports). `SAFETY_NET=off` gives the v0.1
+single-period profiles, with the balancer's TTL as the only automatic
+fallback.
 
 ## Database and files
 
@@ -676,14 +676,15 @@ DATABASE_PATH=./ocpp-rest.sqlite3 OCPP_PORTS=9000,8011 REST_PORT=8080 \
    {"id_tag":"LABB","amps":16,"phases":3,"ttl_s":0}`. Watch `limit_sent`,
    then `meter_values` and the verdict in `GET /chargers/{id}`.
 4. Change the limit and the phases; watch `limit_verification`. Try
-   `{"amps":0}` — the pause is untested on hardware (underlag §7.2). Repeat
+   `{"amps":0}`: on an Aura the car goes to `SuspendedEVSE` and charges
+   again about 2 s after the limit is raised (LOGBOOK 2026-10-20). Repeat
    a `PUT` with the same values: no `limit_sent` should follow, and the
    session should not flap to `SuspendedEVSE`.
 5. Only then `SAFETY_NET=on` with a short window (`SAFETY_WINDOW_S=180
    REFRESH_INTERVAL_S=60`), a running session, and the energy meter as the
    independent witness: stop ocpp-rest and watch whether the car drops to
    6 A / 1-phase after three minutes. That single experiment decides whether
-   the safety net is real.
+   the safety net is real (on an Aura it was, 2026-10-20).
 
 The lab's admin trick still works: `POST /chargers/{id}/ocpp/{Action}` sends
 any call, and `ClearChargingProfile {"id": N}` is the (destructive) probe for
@@ -736,14 +737,14 @@ station (`LOGBOOK.md`):
   1-phase profile every profile sent, changed or not, pauses it for ~7 s;
 - the safety net, 2026-10-20 (see its section);
 - Basic Auth with a real `AuthorizationKey`, and a key given and rotated
-  over OCPP, 2026-10-21.
+  over OCPP, 2026-10-21, over `wss://` through the public endpoint and its
+  TLS proxy.
 
-Not yet run against hardware: `UnlockConnector`, and long sessions (hours
-of the safety-net refresh re-issuing the same profile id). Basic Auth over
-`wss://` on a real box is not recorded yet: the logbook's hardware runs
-connect through the lab tunnel (`ws://`). Known limits: `Idempotency-Key`
-is logged, not enforced; `GET /transactions/{id}` can be ambiguous for ids
-learned from two different boxes (use `?chargepoint_id=`).
+Not yet run against hardware: `UnlockConnector`, the safety net on a Dawn,
+and long sessions (hours of the safety-net refresh re-issuing the same
+profile id). Known limits: `Idempotency-Key` is logged, not enforced;
+`GET /transactions/{id}` can be ambiguous for ids learned from two different
+boxes (use `?chargepoint_id=`).
 
 License: not chosen yet. It is to be more permissive than LeanCPMS's
 AGPL (decided 2026-10-07). The repository stays private until the gateway

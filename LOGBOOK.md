@@ -209,6 +209,9 @@ test key from the morning's Basic Auth trial; the rotation replaced it.
 event `auth_key` `pending`; the Aura closed the socket and reconnected with
 the new password at 13:14:51, event `auth_key` `active`, nothing pending.
 The whole swap took 45 s, most of it the box's own reconnect.
+SBG-6 has connected over `wss://` through the public endpoint since that
+morning, so the Basic Auth trial and the rotation ran over TLS on the
+internet.
 
 Checked afterwards: the `command` event and the wire file carry
 `<redacted>` for the value; the box's GetConfiguration answers
