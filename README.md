@@ -495,6 +495,17 @@ reconnect backoff, so deploy rarely.
   at the quarter, with or without a running transaction (2026-10-21, Leaf on
   SBG-6: samples at 09:14:49 and 09:15:19, nothing at 09:15:00). Quarter-hour
   energy comes from the 30 s samples. The interval is set back to 0.
+- **Aura takes `AuthorizationKey` over OCPP, hex-encoded, and sends the
+  decoded bytes as the Basic Auth password** (2026-10-21, SBG-6, fw 155,
+  `SecurityProfile` left at 0). A 24-character plain key was `Rejected`; 40
+  hex characters were `Accepted`, after which the box closed the socket
+  (1001) and reconnected with Basic Auth at once. Random hex bytes failed
+  here ("basic auth failed": the password is read as UTF-8); a key whose
+  bytes are ASCII letters and digits, sent as its hex encoding, with the
+  plain key as `auth_key`, connected. So: pick an ASCII key, send
+  `hex(key)` to the box, claim with `key`. The admin page's "Authorization
+  key" field is the same setting. `ChangeConfiguration` and the wire files
+  log the value as sent; redact it before real keys go out this way.
 
 ## Testing
 
