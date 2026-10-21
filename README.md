@@ -22,9 +22,60 @@ Built against what two real ChargeAmps boxes actually do (Aura fw 155, Dawn fw
 1.7.5, see `ocpp-rest-underlag.md` in the lab repository, cited in the code
 as "underlag §n"), not against the specification. v0.1 of
 this code ran against both boxes on 2026-08-26; v0.2 adds persistence,
-admission, authorization, TTLs and the safety net, and has so far only been
-exercised against the simulator and recorded traffic; v0.3 moves storage to
-SQLite and adds `--sim` mode. See "Status" at the end.
+admission, authorization, TTLs and the safety net; v0.3 moves storage to
+SQLite and adds `--sim` mode, and has run on an Aura at a public station
+since 2026-10-20. See "Status" at the end.
+
+## Features
+
+*(verified on hardware)* marks what has run on a real ChargeAmps box (Aura
+fw 155 or Dawn fw 1.7.5; `LOGBOOK.md`, "What the hardware taught us"). The
+rest is covered by the test suite against the simulator.
+
+**Charging control**
+
+- Remote start and stop over REST *(verified on hardware)*.
+- Current and phase limits per connector, sent as a TxProfile on the
+  running transaction, with 1 ⇄ 3 phase switching *(verified on hardware)*.
+- Pause at 0 A and resume *(verified on hardware)*.
+- Every transaction gets a profile at once; limits carry a TTL and fall back
+  to a safe default when it lapses, so a dead balancer means slow charging.
+- A profile is sent only when it changes; after a changed limit the gateway
+  asks the box for a fresh meter reading (`TriggerMessage`).
+- Each limit is checked against `MeterValues`; a profile that did not take
+  is re-sent once, then reported as `limit_divergence`.
+- Running transactions are re-learned from `MeterValues` after a restart or
+  a reconnect without `BootNotification`.
+- Tag authorization from a list kept over REST, with expiry and per-box scope.
+
+**Observability**
+
+- Append-only event log with a gap-free sequence number, read with
+  `GET /events?since=`.
+- Raw wire log of every OCPP message, both directions, as daily JSONL files.
+- State in one SQLite file, no database server; a small status page at `/`.
+- Raw OCPP calls to any box over REST, for debugging.
+
+**Security**
+
+- Charge points authenticate with HTTP Basic Auth *(verified on hardware)*;
+  behind a TLS-terminating proxy that is OCPP 1.6 security profile 2.
+- Keys are generated here and given over OCPP (`ChangeConfiguration
+  AuthorizationKey`); nobody sees one, only its scrypt hash is stored *(verified on hardware)*.
+- Rotation in one call, `POST /chargers/{id}/auth/rotate` (`cpms chargepoints
+  rekey` in LeanCPMS) *(verified on hardware)*.
+- The key never appears in the event log, the wire log or the process logs.
+- The REST API requires a bearer key when `OCPP_REST_API_KEY` is set.
+- A plain HTTP request gets 426 before admission and leaves no row and no event.
+- Limits on unclaimed boxes and on new ids per remote address per hour.
+- Safety net: every profile is a dead-man schedule, so a box drops to 6 A on
+  one phase by itself if the gateway goes away *(verified on hardware)*.
+
+**Development**
+
+- `--sim` mode: simulated ChargeAmps-like boxes inside the gateway, driven
+  over REST.
+- A test suite that needs nothing but `uv`, with replays of recorded traffic.
 
 ## Run
 
@@ -667,18 +718,32 @@ tests/            unit, store, end-to-end, replay (+ fixtures/), sim
 
 v0.2 (2026-09-01): implements ARCHITECTURE §4 in full against the simulator
 and the recorded traffic, including the open-admission rewrite of §4.2
-(observe, then claim). Not yet run against hardware: the safety net (above),
-verified pause, Basic Auth with a real `AuthorizationKey`, `UnlockConnector`,
-and long sessions. Known limits: `Idempotency-Key` is logged, not enforced;
-`GET /transactions/{id}` can be ambiguous for ids learned from two different
-boxes (use `?chargepoint_id=`).
+(observe, then claim).
 
 v0.3 (2026-10-19): SQLite instead of Postgres (fresh schema, no migration
 of v0.2 data), the wire log as files, `--sim` mode, and a profile is sent
 only when it changes (defaults `SAFETY_WINDOW_S` 900, `REFRESH_INTERVAL_S`
 600). REST API and event-log shapes are unchanged; the `/sim` endpoints are
-new and exist only in sim mode. Still not run against hardware, including
-whether skipping unchanged profiles removes the Aura's flapping.
+new and exist only in sim mode. Added since: 426 for plain HTTP and
+`TRUSTED_PROXIES` (2026-10-19), `TriggerMessage(MeterValues)` after a
+changed limit (2026-10-20), keys over OCPP with `auth/rotate` (2026-10-21).
+
+Run against hardware since 2026-10-20, on an Aura (fw 155) at a public
+station (`LOGBOOK.md`):
+
+- limit and phase changes and the verified pause (`amps: 0`), 2026-10-20.
+  With a 3-phase profile a changed current does not pause the car; with a
+  1-phase profile every profile sent, changed or not, pauses it for ~7 s;
+- the safety net, 2026-10-20 (see its section);
+- Basic Auth with a real `AuthorizationKey`, and a key given and rotated
+  over OCPP, 2026-10-21.
+
+Not yet run against hardware: `UnlockConnector`, and long sessions (hours
+of the safety-net refresh re-issuing the same profile id). Basic Auth over
+`wss://` on a real box is not recorded yet: the logbook's hardware runs
+connect through the lab tunnel (`ws://`). Known limits: `Idempotency-Key`
+is logged, not enforced; `GET /transactions/{id}` can be ambiguous for ids
+learned from two different boxes (use `?chargepoint_id=`).
 
 License: not chosen yet. It is to be more permissive than LeanCPMS's
 AGPL (decided 2026-10-07). The repository stays private until the gateway
