@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import http
 import logging
-import weakref
 from urllib.parse import unquote
 
 from aiohttp import web
@@ -55,8 +54,6 @@ class Service:
             self.gw.rate_limit_exempt = self.sim.ids
         self.runner: web.AppRunner | None = None
         self._untrusted_forwarders: set[str] = set()
-        # What admission learnt about a handshake, for the connection it becomes.
-        self._admitted: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self.servers = []
         self.rest_port: int | None = None
         self.ocpp_ports: list[int] = []
@@ -138,14 +135,12 @@ class Service:
         path = request.path
         cp_id = cp_id_from_path(path)
         remote = self._remote(connection, request)
-        result: dict = {}
         try:
-            decision = await self.gw.admit(cp_id, remote, path, request.headers.get("Authorization"), result)
+            decision = await self.gw.admit(cp_id, remote, path, request.headers.get("Authorization"))
         except Exception:  # noqa: BLE001
             log.exception("admission check failed for %s", cp_id)
             decision = (500, "internal error")
         if decision is None:
-            self._admitted[connection] = result
             return None
         status, text = decision
         response = connection.respond(http.HTTPStatus(status), text + "\n")
@@ -159,7 +154,6 @@ class Service:
         log.info("=== %s connected (path=%s, from %s)", cp_id, connection.request.path, remote or "?")
         cp = ChargePoint(cp_id, connection, self.gw)
         cp.remote_address = remote
-        cp.key_ok = bool(self._admitted.pop(connection, {}).get("key_ok"))
         await self.gw.register(cp)
         self.gw.spawn(cp.ensure_capabilities(), name=f"ensure_caps:{cp_id}")
         reason = "closed"

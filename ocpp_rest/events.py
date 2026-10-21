@@ -18,7 +18,7 @@ EVENT_FIELDS: dict[str, tuple[str, ...]] = {
     "disconnected": ("reason",),
     "unknown_chargepoint": ("remote_address", "path", "admitted", "reason"),
     "superseded": ("old_remote_address", "new_remote_address", "old_connected_at", "old_silence_s",
-                   "auth_key_status", "has_auth_key"),
+                   "auth_key_status"),
     "admission": ("change", "until", "for_s", "caller", "admitted"),
     "status_change": ("old_status", "new_status", "error_code", "info", "vendor_error_code"),
     "authorize": ("id_tag", "result", "source"),

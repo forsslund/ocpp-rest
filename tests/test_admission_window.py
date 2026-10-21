@@ -204,7 +204,7 @@ async def test_a_new_connection_supersedes_the_live_one(service_factory, simbox_
         d = ev["data"]
         assert d == {"old_remote_address": "198.51.100.1", "new_remote_address": "203.0.113.7",
                      "old_connected_at": d["old_connected_at"], "old_silence_s": d["old_silence_s"],
-                     "auth_key_status": "none", "has_auth_key": False}
+                     "auth_key_status": "none"}
         assert d["old_connected_at"] and d["old_silence_s"] >= 0
         assert (await api.charger("SIM-P"))["remote_address"] == "203.0.113.7"
         kinds = [e["event"] for e in await api.events(chargepoint_id="SIM-P")
@@ -230,7 +230,7 @@ async def test_a_box_with_a_key_cannot_be_superseded_without_it(service_factory,
         await simbox_factory(svc, cp_id="SIM-K", admit=False, auth_key="box-secret",
                              extra_headers={"X-Forwarded-For": "198.51.100.2"})
         ev = await wait_event(api, "superseded", chargepoint_id="SIM-K")
-        assert ev["data"]["auth_key_status"] == "active" and ev["data"]["has_auth_key"] is True
+        assert ev["data"]["auth_key_status"] == "active"
     finally:
         await api.close()
 
