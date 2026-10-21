@@ -1,5 +1,5 @@
-"""Closed admission with a time-limited open window, and the alarm for two
-parties using one charge point id (superseded connections that ping-pong)."""
+"""Closed admission with a time-limited open window, and the `superseded`
+event when a new connection replaces a live one."""
 from __future__ import annotations
 
 import asyncio
@@ -64,6 +64,7 @@ async def test_window_admits_unknown_ids_then_expires(service_factory, simbox_fa
         assert [e["change"] for e in await admission_events(api)] == ["opened", "expired"]
         # ...but once it reconnects, closed means claimed boxes only.
         await box.drop_link("close")
+        await wait_for(lambda: not box.connected, msg="link down")
         await box.restore_link()
         await wait_for(lambda: box.last_handshake_status == 404, msg="unclaimed refused after the window")
         ev = await wait_event(api, "unknown_chargepoint", chargepoint_id="SIM-NEW-1", reason="unclaimed")
@@ -184,53 +185,13 @@ async def test_a_restart_loses_the_window_and_says_so(isolated_dir):
         await svc.stop()
 
 
-# --- superseded connections and the ping-pong alarm ---------------------------
-
-def test_supersede_returns(monkeypatch):
-    gw = Gateway(make_settings(supersede_window_s=3600), store=None)
-    clock = [1000.0]
-    monkeypatch.setattr("ocpp_rest.gateway.time.monotonic", lambda: clock[0])
-
-    def note(cp, old, new, dt=60.0):
-        clock[0] += dt
-        return gw._note_supersede(cp, old, new)
-
-    # A 4G box changing address now and then, and half-open sockets: no returns.
-    assert note("SIM-4G", "A", "B") == (1, 0)
-    assert note("SIM-4G", "B", "C") == (2, 0)
-    assert note("SIM-4G", "C", "C") == (3, 0)
-    assert note("SIM-4G", None, "D") == (4, 0)
-    # ... nor a box rotating through addresses and coming back to an old one.
-    assert note("SIM-ROT", "A", "B") == (1, 0)
-    assert note("SIM-ROT", "B", "C") == (2, 0)
-    assert note("SIM-ROT", "C", "A") == (3, 0)
-    assert note("SIM-ROT", "A", "B") == (4, 0)
-    # A carrier giving the previous address straight back once: one return, below the default of two.
-    assert note("SIM-BACK", "A", "B") == (1, 0)
-    assert note("SIM-BACK", "B", "A") == (2, 1)
-    # Two parties: every round after the first is a return; the third supersede alarms.
-    assert note("SIM-PP", "R", "X") == (1, 0)
-    assert note("SIM-PP", "X", "R") == (2, 1)
-    assert note("SIM-PP", "R", "X") == (3, 2)
-    assert note("SIM-PP", "X", "R") == (4, 3)
-    # Outside the window the history is forgotten.
-    assert note("SIM-PP", "R", "X", dt=3601) == (1, 0)
-    # An impostor that changes address each time still alarms, on the fourth.
-    assert note("SIM-IMP", "R", "X1") == (1, 0)
-    assert note("SIM-IMP", "X1", "R") == (2, 1)
-    assert note("SIM-IMP", "R", "X2") == (3, 1)
-    assert note("SIM-IMP", "X2", "R") == (4, 2)
-    # A half-open reconnect of one party in between does not break the chain.
-    assert note("SIM-HO", "R", "X") == (1, 0)
-    assert note("SIM-HO", "X", "X") == (2, 0)
-    assert note("SIM-HO", "X", "R") == (3, 1)
-
+# --- superseded connections ---------------------------------------------------
 
 async def _superseded(api: Api, cp_id: str) -> list[dict]:
     return [e["data"] for e in await api.events(event="superseded", chargepoint_id=cp_id)]
 
 
-async def test_one_address_change_is_not_suspicious(service_factory, simbox_factory):
+async def test_a_new_connection_supersedes_the_live_one(service_factory, simbox_factory):
     svc = await service_factory(trusted_proxies=frozenset({"127.0.0.1"}))
     api = await Api(svc.rest_url).open()
     try:
@@ -241,85 +202,41 @@ async def test_one_address_change_is_not_suspicious(service_factory, simbox_fact
                              extra_headers={"X-Forwarded-For": "203.0.113.7"})
         ev = await wait_event(api, "superseded", chargepoint_id="SIM-P")
         d = ev["data"]
-        assert d["old_remote_address"] == "198.51.100.1" and d["new_remote_address"] == "203.0.113.7"
-        assert d["recent"] == 1 and d["returns"] == 0 and d["suspicious"] is False
-        assert d["auth_key_status"] == "none" and d["has_auth_key"] is False
+        assert d == {"old_remote_address": "198.51.100.1", "new_remote_address": "203.0.113.7",
+                     "old_connected_at": d["old_connected_at"], "old_silence_s": d["old_silence_s"],
+                     "auth_key_status": "none", "has_auth_key": False}
         assert d["old_connected_at"] and d["old_silence_s"] >= 0
         assert (await api.charger("SIM-P"))["remote_address"] == "203.0.113.7"
+        kinds = [e["event"] for e in await api.events(chargepoint_id="SIM-P")
+                 if e["event"] in ("superseded", "connected", "disconnected")]
+        assert kinds == ["connected", "superseded", "connected"]       # the old socket's close is silent
     finally:
         await api.close()
 
 
-async def test_two_parties_with_one_id_ping_pong_and_alarm(service_factory, simbox_factory):
+async def test_a_box_with_a_key_cannot_be_superseded_without_it(service_factory, simbox_factory):
     svc = await service_factory(trusted_proxies=frozenset({"127.0.0.1"}))
     api = await Api(svc.rest_url).open()
     try:
-        real = await simbox_factory(svc, cp_id="SIM-PP", reconnect_delay=0.3,
-                                    extra_headers={"X-Forwarded-For": "198.51.100.1"})
-        impostor = await simbox_factory(svc, cp_id="SIM-PP", admit=False, wait=False, reconnect_delay=0.3,
-                                        extra_headers={"X-Forwarded-For": "203.0.113.66"})
-
-        async def alarm():
-            return [d for d in await _superseded(api, "SIM-PP") if d["suspicious"]]
-        await wait_for(alarm, timeout=10, msg="a suspicious supersede")
-        await impostor.stop()
-        ev = await _superseded(api, "SIM-PP")
-        first = next(i for i, d in enumerate(ev) if d["suspicious"])
-        assert first == 2                                  # A->B, B->A, then the third one alarms
-        assert [d["returns"] for d in ev[:3]] == [0, 1, 2]
-        assert {d["new_remote_address"] for d in ev} == {"198.51.100.1", "203.0.113.66"}
-        await wait_for(lambda: real.connected, msg="the real box keeps the id")
-    finally:
-        await api.close()
-
-
-async def test_a_box_with_a_key_is_protected_but_a_leaked_key_still_alarms(service_factory, simbox_factory):
-    svc = await service_factory(trusted_proxies=frozenset({"127.0.0.1"}))
-    api = await Api(svc.rest_url).open()
-    try:
-        await simbox_factory(svc, cp_id="SIM-K", server_auth_key="box-secret", auth_key="box-secret",
-                             reconnect_delay=0.3, extra_headers={"X-Forwarded-For": "198.51.100.1"})
-        stranger = await simbox_factory(svc, cp_id="SIM-K", admit=False, reconnect_delay=0.3,
+        box = await simbox_factory(svc, cp_id="SIM-K", server_auth_key="box-secret", auth_key="box-secret",
+                                   reconnect_delay=30, extra_headers={"X-Forwarded-For": "198.51.100.1"})
+        stranger = await simbox_factory(svc, cp_id="SIM-K", admit=False, reconnect_delay=30,
                                         extra_headers={"X-Forwarded-For": "203.0.113.66"})
         assert stranger.last_handshake_status == 401
-        await asyncio.sleep(0.5)
-        assert await _superseded(api, "SIM-K") == []      # without the key it never gets in
-        await stranger.stop()
-        await simbox_factory(svc, cp_id="SIM-K", admit=False, wait=False, auth_key="box-secret",
-                             reconnect_delay=0.3, extra_headers={"X-Forwarded-For": "203.0.113.67"})
-
-        async def alarm():
-            return [d for d in await _superseded(api, "SIM-K") if d["suspicious"]]
-        hits = await wait_for(alarm, timeout=10, msg="a suspicious supersede with the key")
-        assert hits[0]["auth_key_status"] == "active" and hits[0]["has_auth_key"] is True
+        await asyncio.sleep(0.3)
+        assert await _superseded(api, "SIM-K") == [] and box.connected
+        # The box itself, back on a new socket with its key: superseded, and the key was presented.
+        await box.drop_link("silent")
+        await simbox_factory(svc, cp_id="SIM-K", admit=False, auth_key="box-secret",
+                             extra_headers={"X-Forwarded-For": "198.51.100.2"})
+        ev = await wait_event(api, "superseded", chargepoint_id="SIM-K")
+        assert ev["data"]["auth_key_status"] == "active" and ev["data"]["has_auth_key"] is True
     finally:
         await api.close()
-
-
-async def test_reconnects_from_one_address_never_alarm(service_factory, simbox_factory):
-    """Half-open sockets from the box's own address: superseded, never suspicious. (Two parties
-    behind one address look the same -- which is why TRUSTED_PROXIES matters behind a proxy.)"""
-    svc = await service_factory()
-    api = await Api(svc.rest_url).open()
-    try:
-        await simbox_factory(svc, cp_id="SIM-H", reconnect_delay=0.3)
-        await simbox_factory(svc, cp_id="SIM-H", admit=False, wait=False, reconnect_delay=0.3)
-        await wait_for(lambda: _count_at_least(api, "SIM-H", 4), timeout=10, msg="four supersedes")
-        ev = await _superseded(api, "SIM-H")
-        assert all(d["returns"] == 0 and not d["suspicious"] for d in ev)
-        assert all(d["old_remote_address"] == d["new_remote_address"] == "127.0.0.1" for d in ev)
-    finally:
-        await api.close()
-
-
-async def _count_at_least(api: Api, cp_id: str, n: int) -> bool:
-    return len(await _superseded(api, cp_id)) >= n
 
 
 @pytest.mark.parametrize("env,error", [
     ({"OCPP_ADMISSION_WINDOW_MAX_S": "0"}, "OCPP_ADMISSION_WINDOW_MAX_S"),
-    ({"SUPERSEDE_ALARM_RETURNS": "0"}, "SUPERSEDE_ALARM_RETURNS"),
-    ({"SUPERSEDE_WINDOW_S": "-1"}, "SUPERSEDE_WINDOW_S"),
 ])
 def test_settings_validation(env, error):
     from ocpp_rest.config import Settings
@@ -418,6 +335,7 @@ async def test_closed_admits_claimed_boxes_and_unclaimed_rows_only_in_a_window(i
         # A claimed box reconnects with no window; the unclaimed one does not.
         for b in (ours, stranger):
             await b.drop_link("close")
+            await wait_for(lambda: not b.connected, msg="link down")
             await b.restore_link()
         await wait_for(lambda: ours.connected, msg="claimed box back")
         await wait_for(lambda: stranger.last_handshake_status == 404, msg="unclaimed refused again")
