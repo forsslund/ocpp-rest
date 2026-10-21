@@ -38,7 +38,8 @@ def startup_warnings(settings: Settings) -> None:
                  "%s new ids per address per hour); claim them with PUT /chargers/{id}",
                  settings.max_unclaimed, settings.new_ids_per_ip_per_hour)
     else:
-        log.info("admission CLOSED: unknown charge points get 404")
+        log.info("admission CLOSED: unknown charge points get 404; POST /admission/open {for_s} "
+                 "admits them for at most %g s", settings.admission_window_max_s)
     if settings.accept_all_tags:
         log.warning("OCPP_ACCEPT_ALL_TAGS=true -- every idTag is authorized (dev only)")
     if settings.safety_net:

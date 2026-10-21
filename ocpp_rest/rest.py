@@ -133,6 +133,18 @@ def make_app(gw: Gateway, sim=None) -> web.Application:
     async def rotate_auth_key(request):
         return respond(await gw.rotate_auth_key(request.match_info["id"], caller=caller(request)))
 
+    async def admission(request):
+        return respond(gw.admission_json())
+
+    async def admission_open(request):
+        body = await read_body(request)
+        if "for_s" not in body:
+            raise GatewayError('body must contain "for_s" (seconds)')
+        return respond(await gw.open_admission(body["for_s"], caller=caller(request)))
+
+    async def admission_close(request):
+        return respond(await gw.close_admission(caller=caller(request)))
+
     async def start(request):
         body = await read_body(request)
         r = await gw.remote_start(request.match_info["id"], connector_id(request),
@@ -233,6 +245,9 @@ def make_app(gw: Gateway, sim=None) -> web.Application:
     r = app.router
     r.add_get("/", index)
     r.add_get("/health", health)
+    r.add_get("/admission", admission)
+    r.add_post("/admission/open", admission_open)
+    r.add_post("/admission/close", admission_close)
     r.add_get("/chargers", chargers)
     r.add_get("/chargers/{id}", charger)
     r.add_put("/chargers/{id}", put_charger)

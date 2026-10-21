@@ -68,6 +68,10 @@ rest is covered by the test suite against the simulator.
 - The REST API requires a bearer key when `OCPP_REST_API_KEY` is set.
 - A plain HTTP request gets 426 before admission and leaves no row and no event.
 - Limits on unclaimed boxes and on new ids per remote address per hour.
+- Closed admission with a time-limited open window for commissioning
+  (`POST /admission/open`), in memory, closed by itself.
+- An alarm when two parties use one charge point id and keep superseding
+  each other (`superseded`, `suspicious`).
 - Safety net: every profile is a dead-man schedule, so a box drops to 6 A on
   one phase by itself if the gateway goes away *(verified on hardware)*.
 
@@ -126,10 +130,13 @@ curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/plug -d '{"max_amps":
 | `OCPP_HOST` / `OCPP_PORTS` | `0.0.0.0` / `9000` | websocket listeners, comma-separated ports (Auras 9000 via tunnel, Dawn 8011 via 4G in the lab) |
 | `REST_HOST` / `REST_PORT` | `127.0.0.1` / `8080` | REST API + event log + status page |
 | `OCPP_REST_API_KEY` | – | bearer token required on every REST path except `/health` and `/`. Unset ⇒ no auth, warning at startup |
-| `OCPP_ADMISSION` | `open` | `open`: unknown charge points are admitted unclaimed and observed; `closed`: they get 404. See "Admission" below. (`OCPP_ACCEPT_UNKNOWN` `true`/`false` is the deprecated alias) |
+| `OCPP_ADMISSION` | `open` | `open`: unknown charge points are admitted unclaimed and observed; `closed`: they get 404, except while an admission window is open (`POST /admission/open`). See "Admission" below. (`OCPP_ACCEPT_UNKNOWN` `true`/`false` is the deprecated alias) |
+| `OCPP_ADMISSION_WINDOW_MAX_S` | `3600` | closed mode: the longest admission window `POST /admission/open` accepts |
 | `OCPP_MAX_UNCLAIMED` | `200` | open mode: total unclaimed rows before further unknown boxes get 429 |
 | `OCPP_NEW_IDS_PER_IP_PER_HOUR` | `10` | open mode: new ids admitted per remote address per hour (sliding window, in memory) |
-| `TRUSTED_PROXIES` | – | comma-separated addresses of reverse proxies (e.g. Apache terminating `wss://`) whose `X-Forwarded-For` gives the box's real address; without it every box behind the proxy shares the proxy's address and its per-address limit |
+| `TRUSTED_PROXIES` | – | comma-separated addresses of reverse proxies (e.g. Apache terminating `wss://`) whose `X-Forwarded-For` gives the box's real address; without it every box behind the proxy shares the proxy's address and its per-address limit, and the supersede alarm cannot tell two parties apart. An `X-Forwarded-For` from an address not listed is ignored with a warning (once per address) |
+| `SUPERSEDE_WINDOW_S` | `3600` | how far back the supersede alarm looks (see "Two parties with one id") |
+| `SUPERSEDE_ALARM_RETURNS` | `2` | returns within `SUPERSEDE_WINDOW_S` that make a `superseded` event `suspicious` |
 | `OCPP_ACCEPT_ALL_TAGS` | `false` | dev: every `Authorize`/`StartTransaction` is `Accepted` |
 | `DEFAULT_AMPS` / `DEFAULT_PHASES` | `6` / `3` | limit issued when no desired limit exists |
 | `DEFAULT_LIMIT_TTL_S` | `300` | TTL of a `PUT …/limit` without `ttl_s` (`ttl_s: 0` = never expires) |
@@ -161,6 +168,9 @@ request: `X-Caller` (recorded in `command` events) and `Idempotency-Key`
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `/health` | `{ok, version, chargers_connected, db_ok, started_at}` — 503 when the database is unreachable |
+| GET | `/admission` | `{default, effective, window, window_max_s}` — `default` is `OCPP_ADMISSION`; `effective` is `open` in open mode or while a window is open, else `closed`; `window` is `null` or `{opened_at, until, for_s, remaining_s, caller, admitted}` (`admitted`: ids let in during it). See "Admission window" |
+| POST | `/admission/open` | `{for_s}` (required, seconds, `0 < for_s ≤ OCPP_ADMISSION_WINDOW_MAX_S`, else 400) — admit unknown ids as in open mode until then. Opening an open window moves its end (either way) and keeps its `admitted`. 409 in open mode. → same shape as `GET` |
+| POST | `/admission/close` | close the window now; idempotent (no window, no event). → same shape as `GET` |
 | GET | `/chargers` | every row of `ocpp.chargepoints` merged with live state (shape in ARCHITECTURE §4.4). `?claimed=false` lists the boxes that connected on their own and nobody has claimed yet |
 | GET | `/chargers/{id}` | one; 404 if unknown. Offline boxes keep `boot`, `remote_address`, `first_seen_at`, `last_seen_at` and the last known `connectors`. Key fields as in `auth/rotate`: `auth_key_status` is `none`, `pending` or `active` |
 | PUT | `/chargers/{id}` | `{name?, allowed?, auth_key?}` — upsert admission **and claim** (`claimed: true`, always). `auth_key` is scrypt-hashed, never returned (`has_auth_key`); `null` clears it and a pending key (always allowed); a key while one is pending is 409. `allowed:false` closes a live connection. Idempotent |
@@ -226,6 +236,73 @@ id is itself the signal. In both modes `allowed: false` means 404
 (`reason: "not_allowed"`) and a live connection is closed.
 
 A plain HTTP request (no `Upgrade: websocket`) gets 426 before admission and leaves no row and no event: on a public host, scanners probe every path within minutes of a certificate appearing.
+
+### Admission window
+
+On a public endpoint, `open` lets anyone who can guess or read a serial
+number create a row, and bots do. `closed` stops that, but then commissioning
+a new box needs its id typed in somewhere first. The window gives both:
+run `closed`, and while a box is being installed open admission for a
+bounded time:
+
+```bash
+curl -s -X POST localhost:8080/admission/open -d '{"for_s": 900}' | jq   # 15 minutes
+curl -s localhost:8080/admission | jq '.window'                          # who got in so far
+curl -s -X POST localhost:8080/admission/close                           # done early
+```
+
+- While the window is open, unknown ids are admitted **exactly as in `open`
+  mode**, spam limits included (`OCPP_MAX_UNCLAIMED`,
+  `OCPP_NEW_IDS_PER_IP_PER_HOUR`); `unknown_chargepoint` says
+  `admitted: true, reason: "window"`. Known ids (claimed, `allowed`) are
+  admitted as always, window or not.
+- It closes by itself at `until` (`admission {change: "expired"}`), or on
+  `POST /admission/close` (`change: "closed"`). Both events carry the ids
+  admitted during the window. `for_s` is capped by
+  `OCPP_ADMISSION_WINDOW_MAX_S` (an hour by default); open it again for more.
+- A box admitted during the window keeps its row (`claimed: false`), so it
+  is admitted after the window too, like any known id: claim it with `PUT`,
+  or `DELETE` it.
+- **The window lives in memory.** A restart closes it; that is
+  deliberate (a forgotten window does not survive a deploy). On the next
+  start the gateway emits `admission {change: "lost"}` if the last
+  `admission` event was an `opened`, so a consumer following the events is
+  never left believing a window is open. `GET /admission` is the truth.
+- In `open` mode a window changes nothing; `POST /admission/open` is 409.
+
+### Two parties with one id
+
+A new connection for an id **supersedes** the live one, and the old socket
+is closed: real boxes come back over a fresh socket while the old one is
+half-open (Dawn returned from a new 4G address while its dead socket stayed
+open for eight minutes). That stays. But it also means anyone presenting a
+box's id takes the box's place, and the box takes it back on its next
+reconnect: two parties kicking each other out.
+
+Every supersede emits `superseded` with the old and new remote addresses
+(behind a proxy only if it is in `TRUSTED_PROXIES`; otherwise both are the
+proxy's address), how long the old connection had been silent, the box's
+`auth_key_status`, and two counts over the last `SUPERSEDE_WINDOW_S` (an
+hour): `recent`, the supersedes of this id, and `returns`, the supersedes by
+an address that an earlier one in the window pushed out (A→B, then B→A).
+`suspicious` is `returns ≥ SUPERSEDE_ALARM_RETURNS` (2), and is logged as
+a warning.
+
+Why these numbers: a 4G box whose address changes makes A→B, later B→C —
+no returns. A half-open socket makes A→A — no return. A carrier that hands
+an old address back once makes one return, below the threshold. Two
+parties make one return per round: A→B, B→A (1), A→B (2) alarms on the
+third supersede. Aura reconnects within about three minutes, so an
+impostor that keeps trying is flagged within minutes; one that tries every
+twenty minutes still within the hour. The history is in memory and per id;
+a restart forgets it.
+
+A box with an active key (Basic Auth) is already protected: a party without
+the key gets 401 and never supersedes it. The alarm fires regardless of
+`auth_key_status`, because a ping-pong with the key means the key has
+leaked (or two boxes were given the same id). Two parties behind one
+address (or behind a proxy missing from `TRUSTED_PROXIES`) look like
+half-open sockets and are not flagged; the `superseded` events still show.
 
 Per-box Basic Auth is opt-in and comes after the claim, so "does it connect
 at all?" never competes with "is the key right?". Either set a key the box
@@ -293,7 +370,9 @@ present (`null` when unknown).
 | `connected` | `{remote_address}` |
 | `boot` | `{vendor, model, firmware, serial, meter_type, capabilities}` — also after the capability read on a reconnect without `BootNotification` |
 | `disconnected` | `{reason}` |
-| `unknown_chargepoint` | `{remote_address, path, admitted, reason}` — a box we had no row for connected. `admitted: true` (open mode, row created unclaimed) or `false` with `reason` ∈ `closed, max_unclaimed, rate_limited, not_allowed, missing_id` |
+| `unknown_chargepoint` | `{remote_address, path, admitted, reason}` — a box we had no row for connected. `admitted: true` (row created unclaimed; `reason` is `null` in open mode, `"window"` during an admission window) or `false` with `reason` ∈ `closed, max_unclaimed, rate_limited, not_allowed, missing_id` |
+| `superseded` | `{old_remote_address, new_remote_address, old_connected_at, old_silence_s, auth_key_status, recent, returns, suspicious}` — a new connection for this id replaced a live one, which is closed (no `disconnected` follows for it); `connected` follows. `recent`: supersedes of this id within `SUPERSEDE_WINDOW_S`, this one included; `returns`: those made by an address an earlier one pushed out; `suspicious`: `returns ≥ SUPERSEDE_ALARM_RETURNS`, two parties using one id. `auth_key_status` (`none`, `pending`, `active`) is the box's at that moment: with `active` the new connection presented the key. See "Two parties with one id" |
+| `admission` | `{change, until, for_s, caller, admitted}` — the admission window, `chargepoint_id` null. `change` ∈ `opened` (also when an open window is moved; `until`, `for_s`, `caller` = `X-Caller`), `closed` (`POST /admission/close`; `caller`), `expired` (it ran out), `lost` (emitted at startup: the gateway stopped while it was open). `admitted`: ids admitted during the window (`closed`, `expired`), else `null` |
 | `status_change` | `{old_status, new_status, error_code, info, vendor_error_code}` — connector 0 is the box |
 | `authorize` | `{id_tag, result, source: "authorize"\|"start_transaction"}` |
 | `session_start` | `{id_tag, meter_start_wh, started_at, authorized}` |
@@ -399,7 +478,9 @@ All of this follows from the lab results, not from the spec.
 - **Liveness is message age:** `responsive` = last message younger than
   2 × heartbeat interval, regardless of TCP.
 - **Reconnects are per connection:** a stale socket's cleanup never removes
-  a newer live connection for the same id (a superseded socket is closed).
+  a newer live connection for the same id (a superseded socket is closed,
+  and `superseded` says so; two parties alternating are flagged
+  `suspicious`).
 - **One outstanding OCPP call per charge point**; calls queue.
 - **Capabilities are read, not configured:** `GetConfiguration` at boot, and
   5 s after a connect without `BootNotification` (Dawn reconnects that way).
@@ -551,7 +632,14 @@ is connected over `wss://` (Basic Auth over TLS, OCPP security profile 2):
 its id alone (profile 0) — fine while commissioning, not afterwards. Over
 plain `ws://` the key would cross the network in the clear. A public endpoint runs `open` by default; the two limits keep
 strangers to a bounded list of unclaimed rows, and `OCPP_ADMISSION=closed` is
-there if you want none at all.
+there if you want none at all. Once every real box is claimed, run `closed`
+and open an admission window (`POST /admission/open`) while commissioning
+a new one. `closed` refuses only ids without a row: rows that strangers
+created while the gateway ran `open` stay admitted, so delete the unclaimed
+ones you do not recognise (`GET /chargers?claimed=false`, `DELETE`) when you
+switch; they also count against `OCPP_MAX_UNCLAIMED` during a window. Behind a proxy, set `TRUSTED_PROXIES` to its address: without
+it, every box has the proxy's address, the per-address limit counts them as
+one, and the supersede alarm is blind.
 Systemd or pm2 (`ecosystem.config.js`) keeps it running; the process is
 stateless apart from its SQLite file. Every restart costs the Auras ~3 minutes of
 reconnect backoff, so deploy rarely.
@@ -625,6 +713,11 @@ reconnect without `BootNotification`, divergence re-send and event, an
 unchanged limit not being re-sent, the refresh leaving recent profiles alone,
 a `TriggerMessage(MeterValues)` after a changed limit (one per burst, none
 for refreshes, none without `RemoteTrigger` or with `METER_TRIGGER_DELAY_S=0`),
+the admission window (unknown ids admitted with the spam limits, expiry,
+close, a moved end, `lost` after a restart) and the supersede alarm
+(an address change and same-address reconnects stay quiet; two simulated
+boxes with one id ping-pong and alarm on the third supersede, also with a
+leaked key, while a box without the key gets 401),
 event paging and the wire log, the SQLite store (types, gap-free sequence
 across a restart), and sim mode (scenario parsing, plug/unplug/car/drop-link
 driving a session end to end).
@@ -643,7 +736,8 @@ ws://127.0.0.1:9000/OCPP16`) is an importable, N-connector ChargeAmps-like
 box with all the quirks above plus a control API (`SIMBOX_CTL_PORT`, default 9100):
 `POST /plug {connector, id_tag?}`, `POST /unplug`, `POST /car {connector,
 max_amps, phases, full_after_wh}`, `POST /drop-link {mode: silent|close}`,
-`POST /restore-link`, `GET /state`. Env: `SIMBOX_CONNECTORS`,
+`POST /restore-link`, `GET /state`. `SimBoxConfig.extra_headers` adds
+handshake headers (an `X-Forwarded-For` plays a box behind a proxy). Env: `SIMBOX_CONNECTORS`,
 `SIMBOX_AUTH_KEY`, `SIMBOX_SKIP_BOOT_ON_RECONNECT`, `SIMBOX_RESUME_TX`,
 `SIMBOX_METER_INTERVAL`, `SIMBOX_MAX_PROFILES`, `SIMBOX_MAX_STACK_LEVEL`.
 `TriggerMessage(MeterValues)` makes it send one `MeterValues` (context
@@ -727,7 +821,8 @@ only when it changes (defaults `SAFETY_WINDOW_S` 900, `REFRESH_INTERVAL_S`
 600). REST API and event-log shapes are unchanged; the `/sim` endpoints are
 new and exist only in sim mode. Added since: 426 for plain HTTP and
 `TRUSTED_PROXIES` (2026-10-19), `TriggerMessage(MeterValues)` after a
-changed limit (2026-10-20), keys over OCPP with `auth/rotate` (2026-10-21).
+changed limit (2026-10-20), keys over OCPP with `auth/rotate` (2026-10-21),
+the admission window and the supersede alarm (2026-10-21, simulator only).
 
 Run against hardware since 2026-10-20, on an Aura (fw 155) at a public
 station (`LOGBOOK.md`):
