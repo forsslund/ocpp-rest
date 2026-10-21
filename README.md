@@ -259,7 +259,8 @@ curl -s -X POST localhost:8080/admission/close                           # done 
   mode**, spam limits included (`OCPP_MAX_UNCLAIMED`,
   `OCPP_NEW_IDS_PER_IP_PER_HOUR`); `unknown_chargepoint` says
   `admitted: true, reason: "window"`, which is how to see what a window let
-  in. Existing unclaimed rows are admitted too while it is open. Claimed,
+  in. Existing unclaimed rows are admitted too while it is open, with the
+  same event. Claimed,
   `allowed` boxes are admitted as always, window or not.
 - It ends at `until` without an event (the `opened` event carries
   `until`), or on `POST /admission/close` (`admission {change: "closed"}`).
@@ -373,7 +374,7 @@ present (`null` when unknown).
 | `connected` | `{remote_address}` |
 | `boot` | `{vendor, model, firmware, serial, meter_type, capabilities}` — also after the capability read on a reconnect without `BootNotification` |
 | `disconnected` | `{reason}` |
-| `unknown_chargepoint` | `{remote_address, path, admitted, reason}` — a box we had no row for connected. `admitted: true` (row created unclaimed; `reason` is `null` in open mode, `"window"` during an admission window) or `false` with `reason` ∈ `closed` (unknown id, closed mode), `unclaimed` (a row that was never claimed, closed mode without a window), `max_unclaimed, rate_limited, not_allowed, missing_id` |
+| `unknown_chargepoint` | `{remote_address, path, admitted, reason}` — a box we had no row for connected, or (closed mode) an unclaimed one. `admitted: true` (`reason` is `null` in open mode, where the row is created unclaimed; `"window"` during an admission window, for a new row or an existing unclaimed one) or `false` with `reason` ∈ `closed` (unknown id, closed mode), `unclaimed` (a row that was never claimed, closed mode without a window), `max_unclaimed, rate_limited, not_allowed, missing_id` |
 | `superseded` | `{old_remote_address, new_remote_address, old_connected_at, old_silence_s, auth_key_status}` — a new connection for this id replaced a live one, which is closed (no `disconnected` follows for it); `connected` follows. `auth_key_status` (`none`, `pending`, `active`) is the box's at that moment; with `active` the new connection presented the key. See "Superseded connections" |
 | `admission` | `{change, until, for_s, caller}` — the admission window, `chargepoint_id` null. `change` ∈ `opened` (also when an open window is moved; `until`, `for_s`, `caller` = `X-Caller`), `closed` (`POST /admission/close` while one was open; `caller`). A window that runs out, or is lost in a restart, emits nothing: `until` says when it ends |
 | `status_change` | `{old_status, new_status, error_code, info, vendor_error_code}` — connector 0 is the box |

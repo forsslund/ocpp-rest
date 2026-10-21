@@ -206,10 +206,13 @@ class Gateway:
         if not row["claimed"] and self.settings.admission != "open" and not created:
             # Closed means claimed boxes only: a row created while the gateway
             # ran open (a bot, a guessed serial) or during an earlier window
-            # gets in again only while a window is open. A connection already
-            # up when the window ends is left alone until it reconnects.
+            # gets in again only while a window is open, and says so like a new
+            # id does. A connection already up when the window ends is left
+            # alone until it reconnects.
             if not self.window_open():
                 return await refuse(404, "unknown charge point", "unclaimed")
+            await self.events.emit("unknown_chargepoint", cp_id, remote_address=remote_address,
+                                   path=path, admitted=True, reason="window")
         if row["auth_key_hash"] or row["auth_key_pending_hash"]:
             creds = parse_basic_auth(auth_header)
             async with self._key_lock(cp_id):
