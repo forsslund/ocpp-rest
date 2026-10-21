@@ -260,3 +260,11 @@ Open: production should set `TRUSTED_PROXIES` so `superseded` shows real
 addresses, and the bots' unclaimed rows should be deleted before the
 switch to `closed`, since a window would let them in and they count
 against `OCPP_MAX_UNCLAIMED`.
+
+## 2026-10-21 — production runs closed admission
+
+Deployed #6 and switched storboxen to `OCPP_ADMISSION=closed` (the old env
+file is kept as `ocpp-rest.env.bak-admission-open`). All twelve rows were
+claimed beforehand, so nothing was cleaned up. An unknown id through the
+public endpoint now gets 404; SBG-6 came back with its key in about three
+minutes. New boxes are commissioned with `cpms admission open --for 15m`.
