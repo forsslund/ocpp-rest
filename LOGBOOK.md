@@ -200,3 +200,18 @@ startades igen (efter 3 min 40 s). Inställningarna är återställda
 Därmed är skyddsnätet verifierat, inte bara de två delarna (profilen
 överlever, boxen tickar ett schema). Öppet: bilar som inte laddar på 6 A
 (`leancpms/docs/LATER.md`).
+
+## 2026-10-21 — keys over OCPP, first rotation on hardware
+
+`POST /chargers/{id}/auth/rotate` (#4) deployed. SBG-6 had a hand-set
+test key from the morning's Basic Auth trial; the rotation replaced it.
+13:14:06 UTC: ChangeConfiguration AuthorizationKey (hex) → `Accepted`,
+event `auth_key` `pending`; the Aura closed the socket and reconnected with
+the new password at 13:14:51, event `auth_key` `active`, nothing pending.
+The whole swap took 45 s, most of it the box's own reconnect.
+
+Checked afterwards: the `command` event and the wire file carry
+`<redacted>` for the value; the box's GetConfiguration answers
+AuthorizationKey with an empty value, so reading it back leaks nothing.
+Wire files from before the deploy still hold the earlier test keys in
+hex; those keys are dead now.
