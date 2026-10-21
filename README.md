@@ -283,12 +283,12 @@ half-open (Dawn returned from a new 4G address while its dead socket stayed
 open for eight minutes). Every supersede emits `superseded` with the old
 and new remote addresses (behind a proxy only if it is in
 `TRUSTED_PROXIES`; otherwise both are the proxy's address), how long the
-old connection had been silent, the box's `auth_key_status`, and whether
-the new connection presented a valid key (`has_auth_key`).
+old connection had been silent, and the box's `auth_key_status`.
 
 This also means that anyone presenting a box's id takes its place. A box
 with an active key (Basic Auth) is protected from that: a party without the
-key gets 401 and never supersedes it. The gateway raises no alarm of its
+key gets 401 and never supersedes it, so with `auth_key_status: "active"`
+the new connection presented the key. The gateway raises no alarm of its
 own; the `superseded` events carry what a consumer needs to spot two
 parties replacing each other.
 
@@ -373,7 +373,7 @@ present (`null` when unknown).
 | `boot` | `{vendor, model, firmware, serial, meter_type, capabilities}` — also after the capability read on a reconnect without `BootNotification` |
 | `disconnected` | `{reason}` |
 | `unknown_chargepoint` | `{remote_address, path, admitted, reason}` — a box we had no row for connected. `admitted: true` (row created unclaimed; `reason` is `null` in open mode, `"window"` during an admission window) or `false` with `reason` ∈ `closed` (unknown id, closed mode), `unclaimed` (a row that was never claimed, closed mode without a window), `max_unclaimed, rate_limited, not_allowed, missing_id` |
-| `superseded` | `{old_remote_address, new_remote_address, old_connected_at, old_silence_s, auth_key_status, has_auth_key}` — a new connection for this id replaced a live one, which is closed (no `disconnected` follows for it); `connected` follows. `auth_key_status` (`none`, `pending`, `active`) is the box's at that moment; `has_auth_key` is true when the new connection presented a valid key (the active one, or a pending one, which it thereby made active). See "Superseded connections" |
+| `superseded` | `{old_remote_address, new_remote_address, old_connected_at, old_silence_s, auth_key_status}` — a new connection for this id replaced a live one, which is closed (no `disconnected` follows for it); `connected` follows. `auth_key_status` (`none`, `pending`, `active`) is the box's at that moment; with `active` the new connection presented the key. See "Superseded connections" |
 | `admission` | `{change, until, for_s, caller, admitted}` — the admission window, `chargepoint_id` null. `change` ∈ `opened` (also when an open window is moved; `until`, `for_s`, `caller` = `X-Caller`), `closed` (`POST /admission/close`; `caller`), `expired` (it ran out), `lost` (emitted at startup: the gateway stopped while it was open). `admitted`: ids admitted during the window (`closed`, `expired`), else `null` |
 | `status_change` | `{old_status, new_status, error_code, info, vendor_error_code}` — connector 0 is the box |
 | `authorize` | `{id_tag, result, source: "authorize"\|"start_transaction"}` |

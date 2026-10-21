@@ -175,10 +175,8 @@ class Gateway:
     # --- admission (§4.2) ---------------------------------------------------
 
     async def admit(self, cp_id: str, remote_address, path: str,
-                    auth_header: str | None, result: dict | None = None) -> tuple[int, str] | None:
+                    auth_header: str | None) -> tuple[int, str] | None:
         """None = accept the handshake; else (http_status, text) to reject.
-        `result["key_ok"]` is set to whether the handshake presented a valid
-        key (the active one, or a pending one that now becomes active).
 
         Open by default (§4.2): an unknown id gets a row with claimed=false and
         is observed; somebody claims it later with PUT. The installer's only
@@ -238,8 +236,7 @@ class Gateway:
                 if row is None:
                     return await refuse(404, "unknown charge point", "not_allowed")
                 pending, active = row["auth_key_pending_hash"], row["auth_key_hash"]
-                matched_pending = creds is not None and bool(pending) and verify_key(creds[1], pending)
-                if matched_pending:
+                if creds is not None and pending and verify_key(creds[1], pending):
                     # The box uses the key it was given: from now on it is the key.
                     if await self.store.activate_pending_auth_key(cp_id, pending, self.now()):
                         log.info("%s: connected with its new authorization key -- now required", cp_id)
@@ -254,9 +251,6 @@ class Gateway:
                                            message=f"basic auth failed from {remote_address}")
                     return 401, "authentication required"
                 self._key_refused.pop(cp_id, None)
-                if result is not None:
-                    # Past the check above, an active key was presented and verified.
-                    result["key_ok"] = bool(matched_pending or active)
             if creds is not None and creds[0] != cp_id:
                 # Profile 1 says username = charge point id; the password is
                 # what actually proves identity, so only warn.
@@ -307,8 +301,7 @@ class Gateway:
         if superseded is not None:
             row = await self.store.get_chargepoint(cp.id)
             status = self.auth_key_json(row)["auth_key_status"] if row else "none"
-            await self.events.emit("superseded", cp.id, auth_key_status=status,
-                                   has_auth_key=bool(getattr(cp, "key_ok", False)), **superseded)
+            await self.events.emit("superseded", cp.id, auth_key_status=status, **superseded)
         await self.events.emit("connected", cp.id, remote_address=cp.remote_address)
 
     async def unregister(self, cp, reason) -> None:
