@@ -95,7 +95,7 @@ curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/plug -d '{"max_amps":
 | `WIRE_LOG_RETENTION_DAYS` | `90` | wire log day files older than this are deleted hourly |
 | `REMOTE_START_GRACE_S` | `120` | an `id_tag` used in a REST start is auto-accepted this long |
 | `AUTH_KEY_CLOSE_AFTER_S` | `30` | after `auth/rotate`, a box still on its old connection this long is disconnected so it reconnects with the new key |
-| `AUTH_KEY_CONFIRM_S` | `600` | a new key not used in a handshake within this long is given up: every key requirement for the box is dropped (`auth_key {change: "released"}`) |
+| `AUTH_KEY_CONFIRM_S` | `600` | how long a new key may stay pending before the gateway settles it: dropped if the box is connected without it (`unused`), every key dropped if the box has been refused this long (`released`) |
 | `LOG_LEVEL` | `INFO` | |
 
 ## REST API
@@ -112,15 +112,15 @@ request: `X-Caller` (recorded in `command` events) and `Idempotency-Key`
 | GET | `/health` | `{ok, version, chargers_connected, db_ok, started_at}` — 503 when the database is unreachable |
 | GET | `/chargers` | every row of `ocpp.chargepoints` merged with live state (shape in ARCHITECTURE §4.4). `?claimed=false` lists the boxes that connected on their own and nobody has claimed yet |
 | GET | `/chargers/{id}` | one; 404 if unknown. Offline boxes keep `boot`, `remote_address`, `first_seen_at`, `last_seen_at` and the last known `connectors`. Key fields as in `auth/rotate`: `auth_key_status` is `none`, `pending` or `active` |
-| PUT | `/chargers/{id}` | `{name?, allowed?, auth_key?}` — upsert admission **and claim** (`claimed: true`, always). `auth_key` is scrypt-hashed, never returned (`has_auth_key`); `null` clears it; either drops a pending key. `allowed:false` closes a live connection. Idempotent |
-| POST | `/chargers/{id}/auth/rotate` | give the connected box a new key over OCPP (see *Keys over OCPP*). → `{box_status, has_auth_key, auth_key_status, auth_key_pending_since}`; 409 if not connected. The key is never returned |
+| PUT | `/chargers/{id}` | `{name?, allowed?, auth_key?}` — upsert admission **and claim** (`claimed: true`, always). `auth_key` is scrypt-hashed, never returned (`has_auth_key`); `null` clears it and a pending key (always allowed); a key while one is pending is 409. `allowed:false` closes a live connection. Idempotent |
+| POST | `/chargers/{id}/auth/rotate` | give the connected box a new key over OCPP (see *Keys over OCPP*). → `{box_status, has_auth_key, auth_key_status, auth_key_pending_since}`; 409 if not connected or a key is already pending. The key is never returned |
 | DELETE | `/chargers/{id}` | forget the box; a live connection is closed. In `open` mode it is re-admitted unclaimed the next time it connects; in `closed` mode it gets 404 |
 | POST | `/chargers/{id}/connectors/{n}/start` | `{id_tag?, amps?, phases?, ttl_s?}` → `RemoteStartTransaction`. `amps` is stored as the desired limit. `id_tag` defaults to `OCPP-REST` and is auto-accepted for `REMOTE_START_GRACE_S` |
 | POST | `/chargers/{id}/connectors/{n}/stop` | `RemoteStopTransaction` on the active transaction; 409 if none |
 | PUT | `/chargers/{id}/connectors/{n}/limit` | `{amps, phases, ttl_s?, reason?, set_by?}` — `amps` 0 (pause) or 6–32 (float ok), `phases` 1\|3. Applied now if a transaction runs, else at the next start. Idempotent: the same amps/phases as already issued renews the TTL without re-sending the profile (`note` says so) |
 | DELETE | `/chargers/{id}/connectors/{n}/limit` | drop the desired limit → default applies (issued immediately if a transaction runs) |
 | POST | `/chargers/{id}/connectors/{n}/unlock` | `UnlockConnector` (untested on hardware) |
-| POST | `/chargers/{id}/ocpp/{Action}` | raw call, body = kwargs of `ocpp.v16.call.{Action}` in snake_case. The debugging tool from the lab |
+| POST | `/chargers/{id}/ocpp/{Action}` | raw call, body = kwargs of `ocpp.v16.call.{Action}` in snake_case. The debugging tool from the lab. `ChangeConfiguration` of `AuthorizationKey` is refused (400): it goes through `auth/rotate` |
 | GET | `/transactions/{tx_id}` | record (§4.5); `?chargepoint_id=` disambiguates ids learned from different boxes |
 | GET | `/transactions?active=true` | active transactions; without `active` the 200 most recent (`?chargepoint_id=`, `?limit=`) |
 | PUT | `/authorizations/{id_tag}` | `{expires_at?, chargepoint_ids?, parent_id_tag?, note?}` — `chargepoint_ids` null = valid everywhere |
@@ -187,24 +187,34 @@ digits), stores its hash as *pending* and sends the box
 `ChangeConfiguration(AuthorizationKey, hex(key))`, the encoding Aura takes
 (see the hardware notes). Nobody types or sees the key: it exists in the
 gateway's memory and in the box, and only its scrypt hash is stored. The
-event log and the wire files show `"<redacted>"` instead of the value, also
-for a `ChangeConfiguration` of `AuthorizationKey` sent through the raw
-endpoint.
+event log and the wire files show `"<redacted>"` instead of the value; the
+raw endpoint refuses to set `AuthorizationKey`, since a key set behind the
+gateway's back locks out a box that has one. One key is pending at a time.
 
-- `Rejected`, `NotSupported` or a CALLERROR: the pending key is dropped and
-  nothing changes (`auth_key {change: "rejected"}`).
-- `Accepted`: `auth_key {change: "pending"}`. Admission now accepts the new
-  key besides the old one (or, with no old key, any handshake). Aura closes
-  the socket and reconnects with the key at once; a box still on the old
-  connection after `AUTH_KEY_CLOSE_AFTER_S` is disconnected. The first
-  handshake with the new key makes it *the* key (`change: "active"`), and
-  from then on it is required.
-- No handshake with the new key within `AUTH_KEY_CONFIRM_S`: the box may
-  have stored it wrongly and would be locked out, so every key requirement
-  for it is dropped (`change: "released"`) and it is admitted on its id
-  alone. Fail open and say so, rather than a dark station; rotate again or
-  investigate.
-- A timeout leaves the key pending, since the box may have taken it.
+- `Rejected` or `NotSupported`: the pending key is dropped and nothing
+  changes (`auth_key {change: "rejected"}`).
+- Anything else (`Accepted`, `RebootRequired`, a timeout, a malformed
+  answer): the box may hold the key, so it stays pending
+  (`change: "pending"`, `box_status` says what the box answered).
+  Admission accepts it besides the old key (or, with no old key, any
+  handshake). Aura closes the socket and reconnects with the key at once;
+  after `Accepted`, a box still on the old connection after
+  `AUTH_KEY_CLOSE_AFTER_S` is disconnected. The first handshake with the
+  new key makes it *the* key (`change: "active"`), required from then on.
+- Still pending after `AUTH_KEY_CONFIRM_S`, and the box is connected: it got
+  in without the key, so it did not take it. The key is dropped and the old
+  requirement stays (`change: "unused"`).
+- Still pending, and the box has been refused for `AUTH_KEY_CONFIRM_S`
+  (counted from the first refusal): it may have stored the key wrongly and
+  be locked out, so every key is dropped and it is admitted on its id alone
+  (`change: "released"`). Fail open and say so, rather than a dark station.
+  Until it gets a key again, anyone presenting its id is admitted — and a
+  newer connection supersedes the box's own — so look at it, then rotate.
+- A box that is simply away (no refusals) keeps the key pending until it
+  is back: it may well hold it, and dropping the old key would let anyone
+  with its id in.
+- `PUT {auth_key: null}` drops every key, pending or not, at any time: the
+  manual way out.
 
 ### Authorization
 
@@ -239,7 +249,7 @@ present (`null` when unknown).
 | `limit_expired` | `{had_amps, had_phases, set_by, now_amps, now_phases}` |
 | `limit_divergence` | `{issued_amps, issued_phases, measured, verdict, resends}` |
 | `command` | `{action, args, result, caller}` — an `AuthorizationKey` value in `args` is `"<redacted>"`; every REST-initiated OCPP call (start/stop/unlock/raw), and the gateway's own `TriggerMessage` after a limit change (`caller: "ocpp-rest"`, with `connector_id` and `transaction_id`; a rejection or timeout shows in `result` and has no other effect); limits are covered by `limit_sent` |
-| `auth_key` | `{change, box_status}` — `change` ∈ `pending` (the box accepted a new key from `auth/rotate`), `rejected` (it did not; `box_status` says how), `active` (it connected with the new key, which is now required), `released` (it did not within `AUTH_KEY_CONFIRM_S`; no key is required any more), `set`, `cleared` (`PUT auth_key`) |
+| `auth_key` | `{change, box_status}` — `change` ∈ `pending` (the box may hold a new key from `auth/rotate`; `box_status` is its answer), `rejected` (it said `Rejected` or `NotSupported`), `active` (it connected with the new key, which is now required), `unused` (it got in without the new key within `AUTH_KEY_CONFIRM_S`; the old requirement stays), `released` (it was refused that long; no key is required any more), `set`, `cleared` (`PUT auth_key`) |
 | `error` | `{where, message}` — failed handshake auth, failed `GetConfiguration`, connector error codes |
 
 Consumers poll `GET /events?since=<cursor>` and are idempotent on `seq`.
@@ -273,7 +283,7 @@ boxes:
 
 Optional keys per box: `connectors`, `auth_key`, `authorization_key` (how
 the box takes a key over OCPP: `hex`, the default and Aura's way,
-`rejected` or `ignored`), `vendor`, `model`,
+`rejected`, `ignored` or `garbled`), `vendor`, `model`,
 `firmware`, `meter_interval` (s, default 5), `skip_boot_on_reconnect`,
 `max_stack_level`, `reconnect_delay` (s, default 3); unknown keys are an
 error. There is no time acceleration: the simulator, the TTLs and the safety
