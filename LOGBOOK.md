@@ -237,12 +237,16 @@ in the README's contract:
   last `admission` event was `opened`.
 - **Supersede alarm.** Every supersede emits `superseded` with the old and
   new remote address (through `TRUSTED_PROXIES`), the old connection's
-  silence, the box's key state, and two counts over `SUPERSEDE_WINDOW_S`
-  (3600 s): supersedes, and *returns* (an address pushed out earlier comes
-  back and pushes out in turn). `suspicious` at 2 returns
-  (`SUPERSEDE_ALARM_RETURNS`): a 4G address change or a half-open socket
-  makes none, a carrier handing an old address back once makes one, two
-  parties make one per round and alarm on the third supersede. A box with
+  silence, the box's key state, whether the new connection presented a
+  valid key, and two counts over `SUPERSEDE_WINDOW_S` (3600 s): supersedes,
+  and *returns*, strict ping-pong (the new address is the one the previous
+  supersede pushed out). `suspicious` at 2 returns
+  (`SUPERSEDE_ALARM_RETURNS`): a 4G address change, a box rotating through
+  addresses or a half-open socket makes none, a carrier handing the
+  previous address straight back once makes one, two parties make one per
+  round and alarm on the third supersede (the fourth if the impostor
+  changes address every time). An impostor striking less than once an hour
+  never alarms; each strike is still a `superseded` event. A box with
   an active key is already safe (no key, 401); the alarm still fires, since
   a ping-pong with the key means it leaked. Without `TRUSTED_PROXIES`
   behind a proxy every address is the proxy's and the alarm cannot fire;
@@ -250,10 +254,16 @@ in the README's contract:
 
 Found in review: shortening an open window left the expiry task asleep on
 the old end, and a window opened while `expired` was being written was
-left without a task; both fixed and tested. Tests: the window (spam limits,
+left without a task; both fixed and tested. An independent review then
+found that counting any earlier pushed-out address as a return flagged a
+4G box rotating A→B→C→A→B; returns are now strict ping-pong. It also led
+to a per-id lock on registration (a third racing connection could leave
+the wrong address stored), the `opened` event written before the window
+opens, `has_auth_key` on `superseded`, `closed` in the close answer, and
+the README's "Keys over OCPP" now lists two known limits of pending keys. Tests: the window (spam limits,
 expiry, close, moved end, restart), ping-pong with two simulated boxes
 behind a simulated proxy (`SimBoxConfig.extra_headers`), with and without
-a key. 78 tests.
+a key. 80 tests.
 
 Open: production needs `TRUSTED_PROXIES` set before the alarm means
 anything, and the unclaimed rows bots created while `open` stay admitted

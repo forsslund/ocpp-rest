@@ -83,6 +83,7 @@ class ChargePoint(BaseChargePoint):
         self.last_message_mono = time.monotonic()
         self.booted = False        # BootNotification seen on *this* connection
         self.superseded = False    # a newer connection for the same id took over
+        self.key_ok = False        # the handshake presented a valid key (set by the service)
 
     # --- traffic ------------------------------------------------------------
 
