@@ -197,6 +197,7 @@ class Gateway:
         if not cp_id:
             return await refuse(404, "missing charge point id", "missing_id")
         row = await self.store.get_chargepoint(cp_id)
+        created = row is None
         if row is None:
             window = self._window if self.window_open() else None
             if self.settings.admission != "open" and window is None:
@@ -222,6 +223,16 @@ class Gateway:
                                    path=path, admitted=True, reason="window" if via_window else None)
         if not row["allowed"]:
             return await refuse(404, "unknown charge point", "not_allowed")
+        if not row["claimed"] and self.settings.admission != "open" and not created:
+            # Closed means claimed boxes only: a row created while the gateway
+            # ran open (a bot, a guessed serial) or during an earlier window
+            # gets in again only while a window is open. A connection already
+            # up when the window ends is left alone until it reconnects.
+            window = self._window if self.window_open() else None
+            if window is None:
+                return await refuse(404, "unknown charge point", "unclaimed")
+            if cp_id not in window.admitted:
+                window.admitted.append(cp_id)
         if row["auth_key_hash"] or row["auth_key_pending_hash"]:
             creds = parse_basic_auth(auth_header)
             async with self._key_lock(cp_id):

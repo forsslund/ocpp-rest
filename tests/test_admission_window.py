@@ -58,10 +58,16 @@ async def test_window_admits_unknown_ids_then_expires(service_factory, simbox_fa
         assert third.last_handshake_status == 404
         ev = await wait_event(api, "unknown_chargepoint", chargepoint_id="SIM-NEW-3")
         assert ev["data"]["reason"] == "closed"
-        # What got in has a row: unclaimed, and admitted from now on like any known id.
+        # What got in has a row, unclaimed. Its connection is left alone when the window ends...
         ch = await api.charger("SIM-NEW-1")
         assert ch["claimed"] is False and ch["connected"]
         assert [e["change"] for e in await admission_events(api)] == ["opened", "expired"]
+        # ...but once it reconnects, closed means claimed boxes only.
+        await box.drop_link("close")
+        await box.restore_link()
+        await wait_for(lambda: box.last_handshake_status == 404, msg="unclaimed refused after the window")
+        ev = await wait_event(api, "unknown_chargepoint", chargepoint_id="SIM-NEW-1", reason="unclaimed")
+        assert ev["data"]["admitted"] is False
     finally:
         await api.close()
 
@@ -364,3 +370,59 @@ async def test_racing_registrations_do_not_interleave():
     assert store.events == [("connected", "198.51.100.1"),
                             ("superseded", "198.51.100.2"), ("connected", "198.51.100.2"),
                             ("superseded", "198.51.100.3"), ("connected", "198.51.100.3")]
+
+
+async def test_closed_admits_claimed_boxes_and_unclaimed_rows_only_in_a_window(isolated_dir):
+    """A row a stranger created while the gateway ran open is refused once it runs closed, admitted
+    again during a window; a claimed box gets in throughout."""
+    from ocpp_rest.simbox import SimBoxConfig, SimBoxRunner
+
+    async def box(svc, cp_id):
+        b = await SimBoxRunner(SimBoxConfig(cp_id=cp_id, url=svc.ocpp_url(), ctl_port=0, meter_interval=0.25,
+                                            reconnect_delay=0.3)).start()
+        await wait_for(lambda: b.connected or b.last_handshake_status not in (None, 101), msg=cp_id)
+        return b
+
+    svc = Service(make_settings())                                   # open, as production runs today
+    await svc.start()
+    try:
+        stranger = await box(svc, "SIM-BOT-1")
+        assert stranger.connected
+        await stranger.stop()
+        api = await Api(svc.rest_url).open()
+        assert (await api.put("/chargers/SIM-OWN-1", {"name": "ours"}))[0] == 200     # claimed
+        await api.close()
+    finally:
+        await svc.stop()
+
+    svc = Service(make_settings(admission="closed"))
+    await svc.start()
+    boxes = []
+    api = await Api(svc.rest_url).open()
+    try:
+        ours = await box(svc, "SIM-OWN-1")
+        boxes.append(ours)
+        assert ours.connected
+        stranger = await box(svc, "SIM-BOT-1")
+        boxes.append(stranger)
+        assert stranger.last_handshake_status == 404 and not stranger.connected
+        ev = await wait_event(api, "unknown_chargepoint", chargepoint_id="SIM-BOT-1", reason="unclaimed")
+        assert ev["data"]["admitted"] is False
+
+        assert (await api.post("/admission/open", {"for_s": 600}))[0] == 200
+        await wait_for(lambda: stranger.connected, msg="the unclaimed row admitted during a window")
+        assert (await api.get("/admission"))[1]["window"]["admitted"] == ["SIM-BOT-1"]
+        st, a = await api.post("/admission/close")
+        assert a["closed"]["admitted"] == ["SIM-BOT-1"]
+
+        # A claimed box reconnects with no window; the unclaimed one does not.
+        for b in (ours, stranger):
+            await b.drop_link("close")
+            await b.restore_link()
+        await wait_for(lambda: ours.connected, msg="claimed box back")
+        await wait_for(lambda: stranger.last_handshake_status == 404, msg="unclaimed refused again")
+    finally:
+        await api.close()
+        for b in boxes:
+            await b.stop()
+        await svc.stop()
