@@ -130,7 +130,7 @@ curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/plug -d '{"max_amps":
 | `OCPP_HOST` / `OCPP_PORTS` | `0.0.0.0` / `9000` | websocket listeners, comma-separated ports (Auras 9000 via tunnel, Dawn 8011 via 4G in the lab) |
 | `REST_HOST` / `REST_PORT` | `127.0.0.1` / `8080` | REST API + event log + status page |
 | `OCPP_REST_API_KEY` | – | bearer token required on every REST path except `/health` and `/`. Unset ⇒ no auth, warning at startup |
-| `OCPP_ADMISSION` | `open` | `open`: unknown charge points are admitted unclaimed and observed; `closed`: they get 404, except while an admission window is open (`POST /admission/open`). See "Admission" below. (`OCPP_ACCEPT_UNKNOWN` `true`/`false` is the deprecated alias) |
+| `OCPP_ADMISSION` | `open` | `open`: unknown charge points are admitted unclaimed and observed; `closed`: only claimed boxes are admitted; unknown ids and unclaimed rows get 404, except while an admission window is open (`POST /admission/open`). See "Admission" below. (`OCPP_ACCEPT_UNKNOWN` `true`/`false` is the deprecated alias) |
 | `OCPP_ADMISSION_WINDOW_MAX_S` | `3600` | closed mode: the longest admission window `POST /admission/open` accepts |
 | `OCPP_MAX_UNCLAIMED` | `200` | open mode: total unclaimed rows before further unknown boxes get 429 |
 | `OCPP_NEW_IDS_PER_IP_PER_HOUR` | `10` | open mode: new ids admitted per remote address per hour (sliding window, in memory) |
@@ -229,10 +229,13 @@ ids from one remote address per hour. Beyond either the handshake gets HTTP
 "rate_limited"}`; the box retries on its own and gets in once a slot frees
 up (claim or delete something). Known ids are never rate limited.
 
-`OCPP_ADMISSION=closed` is the strict list: unknown ids get 404 and
-`unknown_chargepoint {admitted: false, reason: "closed"}`. Use it for a
-hosted instance where every box is provisioned in advance and an unexpected
-id is itself the signal. In both modes `allowed: false` means 404
+`OCPP_ADMISSION=closed` is the strict list: only **claimed** boxes are
+admitted. Unknown ids get 404 and `unknown_chargepoint {admitted: false,
+reason: "closed"}`; a row that exists but was never claimed (created by a
+stranger while the gateway ran `open`, or let in by an earlier window)
+gets 404 and `reason: "unclaimed"`. Use it for a hosted instance where
+every box is provisioned in advance and an unexpected id is itself the
+signal. In both modes `allowed: false` means 404
 (`reason: "not_allowed"`) and a live connection is closed.
 
 A plain HTTP request (no `Upgrade: websocket`) gets 426 before admission and leaves no row and no event: on a public host, scanners probe every path within minutes of a certificate appearing.
@@ -254,15 +257,19 @@ curl -s -X POST localhost:8080/admission/close                           # done 
 - While the window is open, unknown ids are admitted **exactly as in `open`
   mode**, spam limits included (`OCPP_MAX_UNCLAIMED`,
   `OCPP_NEW_IDS_PER_IP_PER_HOUR`); `unknown_chargepoint` says
-  `admitted: true, reason: "window"`. Known ids (claimed, `allowed`) are
-  admitted as always, window or not.
+  `admitted: true, reason: "window"`. Existing unclaimed rows are admitted
+  too while it is open (no event; they are listed in `admitted`). Claimed,
+  `allowed` boxes are admitted as always, window or not.
 - It closes by itself at `until` (`admission {change: "expired"}`), or on
   `POST /admission/close` (`change: "closed"`). Both events carry the ids
   admitted during the window. `for_s` is capped by
   `OCPP_ADMISSION_WINDOW_MAX_S` (an hour by default); open it again for more.
-- A box admitted during the window keeps its row (`claimed: false`), so it
-  is admitted after the window too, like any known id: claim it with `PUT`,
-  or `DELETE` it.
+- A box admitted during the window keeps its row (`claimed: false`). When
+  the window closes or expires, a connection it already has is **left
+  alone** (no disconnect: a box being commissioned should not drop
+  mid-session because the clock ran out); its next handshake is refused
+  with `reason: "unclaimed"` unless it has been claimed (`PUT`) or a window
+  is open again. `DELETE` forgets it.
 - **The window lives in memory.** A restart closes it; that is
   deliberate (a forgotten window does not survive a deploy). On the next
   start the gateway emits `admission {change: "lost"}` if the last
@@ -394,7 +401,7 @@ present (`null` when unknown).
 | `connected` | `{remote_address}` |
 | `boot` | `{vendor, model, firmware, serial, meter_type, capabilities}` — also after the capability read on a reconnect without `BootNotification` |
 | `disconnected` | `{reason}` |
-| `unknown_chargepoint` | `{remote_address, path, admitted, reason}` — a box we had no row for connected. `admitted: true` (row created unclaimed; `reason` is `null` in open mode, `"window"` during an admission window) or `false` with `reason` ∈ `closed, max_unclaimed, rate_limited, not_allowed, missing_id` |
+| `unknown_chargepoint` | `{remote_address, path, admitted, reason}` — a box we had no row for connected. `admitted: true` (row created unclaimed; `reason` is `null` in open mode, `"window"` during an admission window) or `false` with `reason` ∈ `closed` (unknown id, closed mode), `unclaimed` (a row that was never claimed, closed mode without a window), `max_unclaimed, rate_limited, not_allowed, missing_id` |
 | `superseded` | `{old_remote_address, new_remote_address, old_connected_at, old_silence_s, auth_key_status, has_auth_key, recent, returns, suspicious}` — a new connection for this id replaced a live one, which is closed (no `disconnected` follows for it); `connected` follows. `recent`: supersedes of this id within `SUPERSEDE_WINDOW_S`, this one included; `returns`: those whose new address is the one the previous supersede pushed out (strict ping-pong); `suspicious`: `returns ≥ SUPERSEDE_ALARM_RETURNS`, two parties using one id. `auth_key_status` (`none`, `pending`, `active`) is the box's at that moment; `has_auth_key` is true when the new connection presented a valid key (the active one, or a pending one, which it thereby made active). See "Two parties with one id" |
 | `admission` | `{change, until, for_s, caller, admitted}` — the admission window, `chargepoint_id` null. `change` ∈ `opened` (also when an open window is moved; `until`, `for_s`, `caller` = `X-Caller`), `closed` (`POST /admission/close`; `caller`), `expired` (it ran out), `lost` (emitted at startup: the gateway stopped while it was open). `admitted`: ids admitted during the window (`closed`, `expired`), else `null` |
 | `status_change` | `{old_status, new_status, error_code, info, vendor_error_code}` — connector 0 is the box |
@@ -658,10 +665,11 @@ plain `ws://` the key would cross the network in the clear. A public endpoint ru
 strangers to a bounded list of unclaimed rows, and `OCPP_ADMISSION=closed` is
 there if you want none at all. Once every real box is claimed, run `closed`
 and open an admission window (`POST /admission/open`) while commissioning
-a new one. `closed` refuses only ids without a row: rows that strangers
-created while the gateway ran `open` stay admitted, so delete the unclaimed
-ones you do not recognise (`GET /chargers?claimed=false`, `DELETE`) when you
-switch; they also count against `OCPP_MAX_UNCLAIMED` during a window. Behind a proxy, set `TRUSTED_PROXIES` to its address: without
+a new one. `closed` refuses the unclaimed rows strangers created while the
+gateway ran `open` (`reason: "unclaimed"`), but they still count against
+`OCPP_MAX_UNCLAIMED` during a window and would be let in by one, so delete
+the ones you do not recognise (`GET /chargers?claimed=false`, `DELETE`)
+when you switch. Behind a proxy, set `TRUSTED_PROXIES` to its address: without
 it, every box has the proxy's address, the per-address limit counts them as
 one, and the supersede alarm is blind.
 Systemd or pm2 (`ecosystem.config.js`) keeps it running; the process is

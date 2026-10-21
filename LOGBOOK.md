@@ -263,8 +263,18 @@ opens, `has_auth_key` on `superseded`, `closed` in the close answer, and
 the README's "Keys over OCPP" now lists two known limits of pending keys. Tests: the window (spam limits,
 expiry, close, moved end, restart), ping-pong with two simulated boxes
 behind a simulated proxy (`SimBoxConfig.extra_headers`), with and without
-a key. 80 tests.
+a key. 80 tests at this point.
+
+Decided by Jonas the same day: under `closed`, without a window, only
+claimed boxes are admitted. An unclaimed row (a bot's, from the `open`
+days, or one an earlier window let in) gets 404 and
+`unknown_chargepoint {admitted: false, reason: "unclaimed"}`; during a
+window it is admitted and listed in `admitted`. A box connected and
+unclaimed when the window ends is left connected and refused at its next
+handshake: simpler than tracking connections per window, and a box being
+commissioned does not drop mid-session when the clock runs out. 81 tests.
 
 Open: production needs `TRUSTED_PROXIES` set before the alarm means
-anything, and the unclaimed rows bots created while `open` stay admitted
-after a switch to `closed` until they are deleted.
+anything, and the bots' unclaimed rows should still be deleted before the
+switch, since a window would let them in and they count against
+`OCPP_MAX_UNCLAIMED`.
