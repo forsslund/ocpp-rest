@@ -223,46 +223,38 @@ hex; those keys are dead now.
 
 Production runs `OCPP_ADMISSION=open` behind a public `wss://` endpoint, so
 bots and anyone who knows a serial number can create rows, and a newer
-connection for an id always takes over the live one. Two additions, both
-in the README's contract:
+connection for an id always takes over the live one. Additions, all in the
+README's contract:
 
 - **Admission window.** `GET /admission`, `POST /admission/open
-  {"for_s": …}`, `POST /admission/close` (its answer names the window it
-  closed). With `OCPP_ADMISSION=closed`, a window admits unknown ids
-  exactly as open mode does, spam limits included, until it runs out
-  (`OCPP_ADMISSION_WINDOW_MAX_S`, an hour by default). Event `admission`
-  with `change` ∈ `opened`, `closed`, `expired`, `lost`; `closed`/`expired`
-  list the ids it let in, and `unknown_chargepoint` says `reason: "window"`
-  for them. The `opened` event is written before the window opens. The
-  window is in memory: a restart closes it, and the next start emits
-  `lost` if the log's last `admission` event was `opened`.
+  {"for_s": …}`, `POST /admission/close`. With `OCPP_ADMISSION=closed`, a
+  window admits unknown ids exactly as open mode does, spam limits
+  included, until its deadline (`OCPP_ADMISSION_WINDOW_MAX_S`, an hour by
+  default). The window is one deadline in memory with no timer; a restart
+  closes it. Event `admission` on `opened` (with `until`) and on `closed`
+  by command; what a window let in is in `unknown_chargepoint` events
+  with `reason: "window"`.
 - **Closed means claimed** (decided by Jonas the same day). Under
   `closed`, without a window, only claimed boxes are admitted. An unclaimed
   row (a bot's, from the `open` days, or one an earlier window let in) gets
   404 and `unknown_chargepoint {admitted: false, reason: "unclaimed"}`;
-  during a window it is admitted and listed in `admitted`. A box connected
+  during a window it is admitted, with `reason: "window"`. A box connected
   and unclaimed when the window ends is left connected and refused at its
-  next handshake: simpler than tracking connections per window, and a box
-  being commissioned does not drop mid-session when the clock runs out.
+  next handshake: simpler than tracking connections, and a box being
+  commissioned does not drop mid-session when the clock runs out.
 - **`superseded`.** Every supersede of a live connection emits the old and
   new remote address (through `TRUSTED_PROXIES`), the old connection's
-  silence, the box's key state and whether the new connection presented a
-  valid key (`has_auth_key`). Registration is serialised per id, so a
-  third racing connection cannot leave the wrong address stored. An
-  `X-Forwarded-For` from a peer not in `TRUSTED_PROXIES` is logged once.
+  silence and the box's `auth_key_status`. Registration is serialised per
+  id, so a third racing connection cannot leave the wrong address stored.
+  An `X-Forwarded-For` from a peer not in `TRUSTED_PROXIES` is logged once.
 
-A ping-pong alarm (`suspicious` when two addresses kept taking the id from
-each other, with a window and a threshold) was built and then removed
-before merge, by Jonas's decision: every box in production is an Aura with
-Basic Auth, and a box with an active key cannot be superseded by anyone
-without it, so the alarm protected nothing today. The `superseded` events
-carry what such an alarm needs; LeanCPMS's `docs/LATER.md` has it, for
-when a box model without Basic Auth goes into production.
-
-Found in review and fixed, with tests: shortening an open window left the
-expiry task asleep on the old end; a window opened while `expired` was
-being written was left without a task. The README's "Keys over OCPP" now
-lists two known limits of pending keys (behaviour unchanged). 76 tests.
+Simplified before merge, by Jonas's decision, after asking what was
+overkill: a ping-pong alarm on `superseded` (every box in production is an
+Aura with Basic Auth, which cannot be superseded without its key; it is in
+LeanCPMS's `docs/LATER.md`), a `has_auth_key` flag on `superseded`, a
+window object with an expiry task, `expired` and `lost` events and a list
+of admitted ids. The README's "Keys over OCPP" now lists two known limits
+of pending keys (behaviour unchanged). 75 tests.
 
 Open: production should set `TRUSTED_PROXIES` so `superseded` shows real
 addresses, and the bots' unclaimed rows should be deleted before the

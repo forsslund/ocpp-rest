@@ -276,6 +276,8 @@ async def test_closed_admits_claimed_boxes_and_unclaimed_rows_only_in_a_window(i
 
         assert (await api.post("/admission/open", {"for_s": 600}))[0] == 200
         await wait_for(lambda: stranger.connected, msg="the unclaimed row admitted during a window")
+        ev = await wait_event(api, "unknown_chargepoint", chargepoint_id="SIM-BOT-1", reason="window")
+        assert ev["data"]["admitted"] is True and ev["data"]["path"] == "/OCPP16/SIM-BOT-1"
         st, a = await api.post("/admission/close")
         assert a["closed"] is True
 
