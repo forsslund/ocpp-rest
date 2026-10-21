@@ -69,7 +69,7 @@ rest is covered by the test suite against the simulator.
 - A plain HTTP request gets 426 before admission and leaves no row and no event.
 - Limits on unclaimed boxes and on new ids per remote address per hour.
 - Closed admission with a time-limited open window for commissioning
-  (`POST /admission/open`), in memory, closed by itself.
+  (`POST /admission/open`): a deadline in memory.
 - A `superseded` event, with both addresses, whenever a new connection
   replaces a box's live one.
 - Safety net: every profile is a dead-man schedule, so a box drops to 6 A on
@@ -166,9 +166,9 @@ request: `X-Caller` (recorded in `command` events) and `Idempotency-Key`
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `/health` | `{ok, version, chargers_connected, db_ok, started_at}` — 503 when the database is unreachable |
-| GET | `/admission` | `{default, effective, window, window_max_s}` — `default` is `OCPP_ADMISSION`; `effective` is `open` in open mode or while a window is open, else `closed`; `window` is `null` or `{opened_at, until, for_s, remaining_s, caller, admitted}` (`admitted`: ids let in during it). See "Admission window" |
-| POST | `/admission/open` | `{for_s}` (required, seconds, `0 < for_s ≤ OCPP_ADMISSION_WINDOW_MAX_S`, else 400) — admit unknown ids as in open mode until then. Opening an open window moves its end (either way) and keeps its `admitted`. 409 in open mode. → same shape as `GET` |
-| POST | `/admission/close` | close the window now; idempotent (no window, no event). → same shape as `GET`, plus `closed`: the window this call closed (`{opened_at, until, for_s, admitted}`) or `null` |
+| GET | `/admission` | `{default, effective, window, window_max_s}` — `default` is `OCPP_ADMISSION`; `effective` is `open` in open mode or while a window is open, else `closed`; `window` is `null` or `{until, remaining_s}`. See "Admission window" |
+| POST | `/admission/open` | `{for_s}` (required, seconds, `0 < for_s ≤ OCPP_ADMISSION_WINDOW_MAX_S`, else 400) — admit unknown ids as in open mode until then. Opening an open window moves its end (either way). 409 in open mode. → same shape as `GET` |
+| POST | `/admission/close` | close the window now; idempotent (no window, no event). → same shape as `GET`, plus `closed`: `true` if a window was open |
 | GET | `/chargers` | every row of `ocpp.chargepoints` merged with live state (shape in ARCHITECTURE §4.4). `?claimed=false` lists the boxes that connected on their own and nobody has claimed yet |
 | GET | `/chargers/{id}` | one; 404 if unknown. Offline boxes keep `boot`, `remote_address`, `first_seen_at`, `last_seen_at` and the last known `connectors`. Key fields as in `auth/rotate`: `auth_key_status` is `none`, `pending` or `active` |
 | PUT | `/chargers/{id}` | `{name?, allowed?, auth_key?}` — upsert admission **and claim** (`claimed: true`, always). `auth_key` is scrypt-hashed, never returned (`has_auth_key`); `null` clears it and a pending key (always allowed); a key while one is pending is 409. `allowed:false` closes a live connection. Idempotent |
@@ -248,31 +248,32 @@ bounded time:
 
 ```bash
 curl -s -X POST localhost:8080/admission/open -d '{"for_s": 900}' | jq   # 15 minutes
-curl -s localhost:8080/admission | jq '.window'                          # who got in so far
+curl -s localhost:8080/admission | jq '.window'                          # until when
+curl -s 'localhost:8080/events?event=unknown_chargepoint' | jq '.events[] | select(.data.reason == "window")'
 curl -s -X POST localhost:8080/admission/close                           # done early
 ```
 
+- The window is one deadline in memory. Admission compares with it; there
+  is no timer.
 - While the window is open, unknown ids are admitted **exactly as in `open`
   mode**, spam limits included (`OCPP_MAX_UNCLAIMED`,
   `OCPP_NEW_IDS_PER_IP_PER_HOUR`); `unknown_chargepoint` says
-  `admitted: true, reason: "window"`. Existing unclaimed rows are admitted
-  too while it is open (no event; they are listed in `admitted`). Claimed,
+  `admitted: true, reason: "window"`, which is how to see what a window let
+  in. Existing unclaimed rows are admitted too while it is open. Claimed,
   `allowed` boxes are admitted as always, window or not.
-- It closes by itself at `until` (`admission {change: "expired"}`), or on
-  `POST /admission/close` (`change: "closed"`). Both events carry the ids
-  admitted during the window. `for_s` is capped by
-  `OCPP_ADMISSION_WINDOW_MAX_S` (an hour by default); open it again for more.
+- It ends at `until` without an event (the `opened` event carries
+  `until`), or on `POST /admission/close` (`admission {change: "closed"}`).
+  `for_s` is capped by `OCPP_ADMISSION_WINDOW_MAX_S` (an hour by default);
+  open it again for more, which moves the end either way.
 - A box admitted during the window keeps its row (`claimed: false`). When
-  the window closes or expires, a connection it already has is **left
-  alone** (no disconnect: a box being commissioned should not drop
-  mid-session because the clock ran out); its next handshake is refused
-  with `reason: "unclaimed"` unless it has been claimed (`PUT`) or a window
-  is open again. `DELETE` forgets it.
-- **The window lives in memory.** A restart closes it; that is
-  deliberate (a forgotten window does not survive a deploy). On the next
-  start the gateway emits `admission {change: "lost"}` if the last
-  `admission` event was an `opened`, so a consumer following the events is
-  never left believing a window is open. `GET /admission` is the truth.
+  the window ends, a connection it already has is **left alone** (no
+  disconnect: a box being commissioned should not drop mid-session because
+  the clock ran out); its next handshake is refused with
+  `reason: "unclaimed"` unless it has been claimed (`PUT`) or a window is
+  open again. `DELETE` forgets it.
+- **A restart closes the window**, without an event; that is deliberate (a
+  forgotten window does not survive a deploy). `GET /admission` is the
+  truth.
 - In `open` mode a window changes nothing; `POST /admission/open` is 409.
 
 ### Superseded connections
@@ -374,7 +375,7 @@ present (`null` when unknown).
 | `disconnected` | `{reason}` |
 | `unknown_chargepoint` | `{remote_address, path, admitted, reason}` — a box we had no row for connected. `admitted: true` (row created unclaimed; `reason` is `null` in open mode, `"window"` during an admission window) or `false` with `reason` ∈ `closed` (unknown id, closed mode), `unclaimed` (a row that was never claimed, closed mode without a window), `max_unclaimed, rate_limited, not_allowed, missing_id` |
 | `superseded` | `{old_remote_address, new_remote_address, old_connected_at, old_silence_s, auth_key_status}` — a new connection for this id replaced a live one, which is closed (no `disconnected` follows for it); `connected` follows. `auth_key_status` (`none`, `pending`, `active`) is the box's at that moment; with `active` the new connection presented the key. See "Superseded connections" |
-| `admission` | `{change, until, for_s, caller, admitted}` — the admission window, `chargepoint_id` null. `change` ∈ `opened` (also when an open window is moved; `until`, `for_s`, `caller` = `X-Caller`), `closed` (`POST /admission/close`; `caller`), `expired` (it ran out), `lost` (emitted at startup: the gateway stopped while it was open). `admitted`: ids admitted during the window (`closed`, `expired`), else `null` |
+| `admission` | `{change, until, for_s, caller}` — the admission window, `chargepoint_id` null. `change` ∈ `opened` (also when an open window is moved; `until`, `for_s`, `caller` = `X-Caller`), `closed` (`POST /admission/close` while one was open; `caller`). A window that runs out, or is lost in a restart, emits nothing: `until` says when it ends |
 | `status_change` | `{old_status, new_status, error_code, info, vendor_error_code}` — connector 0 is the box |
 | `authorize` | `{id_tag, result, source: "authorize"\|"start_transaction"}` |
 | `session_start` | `{id_tag, meter_start_wh, started_at, authorized}` |
@@ -715,8 +716,8 @@ reconnect without `BootNotification`, divergence re-send and event, an
 unchanged limit not being re-sent, the refresh leaving recent profiles alone,
 a `TriggerMessage(MeterValues)` after a changed limit (one per burst, none
 for refreshes, none without `RemoteTrigger` or with `METER_TRIGGER_DELAY_S=0`),
-the admission window (unknown ids admitted with the spam limits, expiry,
-close, a moved end, `lost` after a restart, claimed-only under `closed`),
+the admission window (unknown ids admitted with the spam limits, the
+deadline, close, a moved end, a restart, claimed-only under `closed`),
 `superseded` (both addresses behind a simulated proxy, the key presented,
 a party without the key refused with 401, racing registrations kept in
 order),
