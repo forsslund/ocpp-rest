@@ -148,6 +148,8 @@ class SimBoxConfig:
     concurrent_handlers: bool = True
     handler_delay: float = 0.05          # makes call concurrency observable
     response_timeout: float = 10.0
+    # Extra handshake headers, e.g. X-Forwarded-For to play a box behind a proxy.
+    extra_headers: dict[str, str] | None = None
 
     @classmethod
     def from_env(cls, argv: list[str] | None = None) -> "SimBoxConfig":
@@ -516,7 +518,7 @@ class SimBoxRunner:
                     break
                 await asyncio.sleep(0.05)
                 continue
-            headers = {}
+            headers = dict(self.cfg.extra_headers or {})
             if self.cfg.auth_key is not None:
                 token = base64.b64encode(f"{self.cfg.cp_id}:{self.cfg.auth_key}".encode()).decode()
                 headers["Authorization"] = f"Basic {token}"

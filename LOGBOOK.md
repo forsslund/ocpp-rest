@@ -218,3 +218,43 @@ Checked afterwards: the `command` event and the wire file carry
 AuthorizationKey with an empty value, so reading it back leaks nothing.
 Wire files from before the deploy still hold the earlier test keys in
 hex; those keys are dead now.
+
+## 2026-10-21 — admission window and the supersede alarm (PR, not deployed)
+
+Production runs `OCPP_ADMISSION=open` behind a public `wss://` endpoint, so
+bots and anyone who knows a serial number can create rows, and a newer
+connection for an id always takes over the live one. Two additions, both
+in the README's contract:
+
+- **Admission window.** `GET /admission`, `POST /admission/open
+  {"for_s": …}`, `POST /admission/close`. With `OCPP_ADMISSION=closed`, a
+  window admits unknown ids exactly as open mode does, spam limits
+  included, until it runs out (`OCPP_ADMISSION_WINDOW_MAX_S`, an hour by
+  default). Event `admission` with `change` ∈ `opened`, `closed`,
+  `expired`, `lost`; `closed`/`expired` list the ids it let in, and
+  `unknown_chargepoint` says `reason: "window"` for them. The window is in
+  memory: a restart closes it, and the next start emits `lost` if the log's
+  last `admission` event was `opened`.
+- **Supersede alarm.** Every supersede emits `superseded` with the old and
+  new remote address (through `TRUSTED_PROXIES`), the old connection's
+  silence, the box's key state, and two counts over `SUPERSEDE_WINDOW_S`
+  (3600 s): supersedes, and *returns* (an address pushed out earlier comes
+  back and pushes out in turn). `suspicious` at 2 returns
+  (`SUPERSEDE_ALARM_RETURNS`): a 4G address change or a half-open socket
+  makes none, a carrier handing an old address back once makes one, two
+  parties make one per round and alarm on the third supersede. A box with
+  an active key is already safe (no key, 401); the alarm still fires, since
+  a ping-pong with the key means it leaked. Without `TRUSTED_PROXIES`
+  behind a proxy every address is the proxy's and the alarm cannot fire;
+  an `X-Forwarded-For` from an unlisted peer is now logged once.
+
+Found in review: shortening an open window left the expiry task asleep on
+the old end, and a window opened while `expired` was being written was
+left without a task; both fixed and tested. Tests: the window (spam limits,
+expiry, close, moved end, restart), ping-pong with two simulated boxes
+behind a simulated proxy (`SimBoxConfig.extra_headers`), with and without
+a key. 78 tests.
+
+Open: production needs `TRUSTED_PROXIES` set before the alarm means
+anything, and the unclaimed rows bots created while `open` stay admitted
+after a switch to `closed` until they are deleted.

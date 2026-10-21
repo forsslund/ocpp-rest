@@ -122,6 +122,10 @@ def test_settings_from_env_and_validation():
     d = Settings.from_env({})
     assert (d.safety_window_s, d.refresh_interval_s) == (900, 600.0) and d.wire_log_dir == "./wire"
     assert d.meter_trigger_delay_s == 20.0
+    assert (d.admission_window_max_s, d.supersede_window_s, d.supersede_alarm_returns) == (3600, 3600, 2)
+    e = Settings.from_env({"OCPP_ADMISSION_WINDOW_MAX_S": "900", "SUPERSEDE_WINDOW_S": "600",
+                           "SUPERSEDE_ALARM_RETURNS": "3"})
+    assert (e.admission_window_max_s, e.supersede_window_s, e.supersede_alarm_returns) == (900, 600, 3)
     assert Settings.from_env({"METER_TRIGGER_DELAY_S": "0"}).meter_trigger_delay_s == 0
     from ocpp_rest.main import parse_args
     assert parse_args(["--sim", "x.yaml"]).sim == "x.yaml" and parse_args([]).sim is None
@@ -150,7 +154,8 @@ def test_supported_feature_profiles():
 def test_event_catalogue_matches_architecture():
     expected = {"connected", "boot", "disconnected", "unknown_chargepoint", "status_change", "authorize",
                 "session_start", "session_learned", "session_end", "meter_values", "limit_sent",
-                "limit_verification", "limit_expired", "limit_divergence", "command", "auth_key", "error"}
+                "limit_verification", "limit_expired", "limit_divergence", "command", "auth_key", "error",
+                "superseded", "admission"}
     assert set(EVENT_FIELDS) == expected
 
 

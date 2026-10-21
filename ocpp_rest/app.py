@@ -53,6 +53,7 @@ class Service:
             # use up the per-address budget for new ids.
             self.gw.rate_limit_exempt = self.sim.ids
         self.runner: web.AppRunner | None = None
+        self._untrusted_forwarders: set[str] = set()
         self.servers = []
         self.rest_port: int | None = None
         self.ocpp_ports: list[int] = []
@@ -64,6 +65,7 @@ class Service:
         applied = await self.db.migrate()
         if applied:
             log.info("migrations applied: %s", ", ".join(applied))
+        await self.gw.close_lost_window()
         self.runner = web.AppRunner(make_app(self.gw, self.sim), access_log=None)
         await self.runner.setup()
         site = web.TCPSite(self.runner, self.settings.rest_host, self.settings.rest_port)
@@ -115,6 +117,14 @@ class Service:
 
     def _remote(self, connection, request) -> str | None:
         peer = connection.remote_address[0] if connection.remote_address else None
+        if (peer not in self.settings.trusted_proxies and request.headers.get("X-Forwarded-For")
+                and peer not in self._untrusted_forwarders and len(self._untrusted_forwarders) < 16):
+            # Behind a proxy that is not in TRUSTED_PROXIES every box has the
+            # proxy's address: the per-address limit counts them as one, and
+            # the supersede alarm cannot see two parties alternate.
+            self._untrusted_forwarders.add(peer)
+            log.warning("X-Forwarded-For from %s, which is not in TRUSTED_PROXIES -- ignored. "
+                        "If %s is your reverse proxy, add it.", peer, peer)
         return client_address(peer, request.headers, self.settings.trusted_proxies)
 
     async def _process_request(self, connection, request):
