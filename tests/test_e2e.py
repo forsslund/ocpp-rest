@@ -3,6 +3,7 @@ simulated boxes connecting over real websockets, REST over real HTTP."""
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime
 from urllib.parse import quote
 
@@ -191,6 +192,85 @@ async def test_basic_auth(service, api, simbox_factory):
     # clearing the key removes the requirement
     st, row = await api.put("/chargers/SECURE", {"auth_key": None})
     assert st == 200 and row["has_auth_key"] is False
+
+
+async def test_rotate_auth_key_the_aura_way(service_factory, simbox_factory):
+    svc = await service_factory(auth_key_close_after_s=5, auth_key_confirm_s=10)
+    api = await Api(svc.rest_url).open()
+    try:
+        box = await simbox_factory(svc, cp_id="SIM-KEY")
+        assert (await api.charger("SIM-KEY"))["auth_key_status"] == "none"
+        connections = box.connections
+        st, body = await api.post("/chargers/SIM-KEY/auth/rotate")
+        assert st == 200 and body["box_status"] == "Accepted", body
+        assert body["auth_key_status"] == "pending" and body["auth_key_pending_since"]
+        key = box.cfg.auth_key
+        assert key and len(key) == 20
+        # The box closes the socket itself and comes back with the key.
+        await wait_for(lambda: box.connected and box.connections > connections, msg="reconnect")
+        ch = await wait_for(charger_pred(api, "SIM-KEY", lambda c: c["auth_key_status"] == "active"))
+        assert ch["has_auth_key"] and ch["auth_key_pending_since"] is None
+        changes = [e["data"]["change"] for e in await api.events(event="auth_key")]
+        assert changes == ["pending", "active"]
+        # The key is required now, and it is nowhere in the logs.
+        nokey = await simbox_factory(svc, cp_id="SIM-KEY", admit=False, wait=False)
+        await wait_for(lambda: nokey.last_handshake_status == 401)
+        await nokey.stop()
+        (cmd,) = await api.events(event="command")
+        assert cmd["data"]["args"] == {"key": "AuthorizationKey", "value": "<redacted>"}
+        st, wire = await api.get("/wire?chargepoint_id=SIM-KEY&limit=5000")
+        blob = json.dumps(wire) + json.dumps(await api.events())
+        assert key not in blob and key.encode().hex() not in blob
+        # A second rotation replaces the key; the old one stops working.
+        await api.post("/chargers/SIM-KEY/auth/rotate")
+        await wait_for(lambda: box.cfg.auth_key != key)
+        await wait_for(charger_pred(api, "SIM-KEY", lambda c: c["auth_key_status"] == "active"
+                                    and c["connected"]))
+        old = await simbox_factory(svc, cp_id="SIM-KEY", admit=False, wait=False, auth_key=key)
+        await wait_for(lambda: old.last_handshake_status == 401)
+    finally:
+        await api.close()
+
+
+async def test_rotate_auth_key_refused_or_not_connected(service, api, simbox_factory):
+    st, body = await api.post("/chargers/NOBODY/auth/rotate")
+    assert st == 404
+    await api.put("/chargers/SIM-OFF", {"name": "off"})
+    st, body = await api.post("/chargers/SIM-OFF/auth/rotate")
+    assert st == 409
+    await simbox_factory(service, cp_id="SIM-NO", authorization_key="rejected")
+    st, body = await api.post("/chargers/SIM-NO/auth/rotate")
+    assert st == 200 and body["box_status"] == "Rejected" and body["auth_key_status"] == "none"
+    (ev,) = await api.events(event="auth_key")
+    assert ev["data"] == {"change": "rejected", "box_status": "Rejected"}
+
+
+async def test_rotate_auth_key_released_when_never_used(service_factory, simbox_factory):
+    """A box that says Accepted but keeps its old password would lock itself
+    out; after AUTH_KEY_CONFIRM_S it is admitted on its id instead."""
+    svc = await service_factory(auth_key_close_after_s=0.5, auth_key_confirm_s=2)
+    api = await Api(svc.rest_url).open()
+    try:
+        box = await simbox_factory(svc, cp_id="SIM-DEAF", server_auth_key="old", auth_key="old",
+                                   authorization_key="ignored")
+        assert box.connected
+        connections = box.connections
+        st, body = await api.post("/chargers/SIM-DEAF/auth/rotate")
+        assert body["box_status"] == "Accepted" and body["auth_key_status"] == "pending"
+        # Still on the old connection: the gateway closes it; the old key
+        # still works while the new one is pending.
+        await wait_for(lambda: box.connected and box.connections > connections, msg="forced reconnect")
+        assert (await api.charger("SIM-DEAF"))["auth_key_status"] == "pending"
+        ch = await wait_for(charger_pred(api, "SIM-DEAF", lambda c: c["auth_key_status"] == "none"),
+                            timeout=6)
+        assert ch["has_auth_key"] is False
+        changes = [e["data"]["change"] for e in await api.events(event="auth_key")]
+        assert changes == ["set", "pending", "released"]
+        # Admitted on its id alone now, whatever it sends.
+        stranger = await simbox_factory(svc, cp_id="SIM-DEAF", admit=False, auth_key="whatever")
+        assert stranger.connected
+    finally:
+        await api.close()
 
 
 async def test_api_key_required_when_set(service_factory, simbox_factory):

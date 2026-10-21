@@ -150,8 +150,28 @@ def test_supported_feature_profiles():
 def test_event_catalogue_matches_architecture():
     expected = {"connected", "boot", "disconnected", "unknown_chargepoint", "status_change", "authorize",
                 "session_start", "session_learned", "session_end", "meter_values", "limit_sent",
-                "limit_verification", "limit_expired", "limit_divergence", "command", "error"}
+                "limit_verification", "limit_expired", "limit_divergence", "command", "auth_key", "error"}
     assert set(EVENT_FIELDS) == expected
+
+
+def test_new_auth_key_and_redaction(tmp_path):
+    from ocpp_rest.auth import new_auth_key, redact_config
+    from ocpp_rest.wirelog import WireLog
+
+    k = new_auth_key()
+    assert len(k) == 20 and k.isalnum() and k.isascii() and new_auth_key() != k
+    assert len(k.encode().hex()) == 40
+    args = {"key": "AuthorizationKey", "value": k.encode().hex()}
+    assert redact_config("ChangeConfiguration", args)["value"] == "<redacted>"
+    assert args["value"] != "<redacted>"                                  # not mutated
+    other = {"key": "HeartbeatInterval", "value": "60"}
+    assert redact_config("ChangeConfiguration", other) is other
+    w = WireLog(str(tmp_path / "wire"), retention_days=2)
+    now = datetime(2026, 10, 21, 10, 0, tzinfo=timezone.utc)
+    w.append(now, "SIM-1", "out", f'[2,"a","ChangeConfiguration",{{"key":"AuthorizationKey","value":"{args["value"]}"}}]')
+    w.append(now, "SIM-1", "out", '[2,"b","ChangeConfiguration",{"key":"HeartbeatInterval","value":"60"}]')
+    text = (tmp_path / "wire" / "SIM-1" / "2026-10-21.jsonl").read_text()
+    assert args["value"] not in text and "<redacted>" in text and "HeartbeatInterval" in text
 
 
 def test_wire_log_files_read_and_retention(tmp_path):

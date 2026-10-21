@@ -8,8 +8,12 @@ import binascii
 import hashlib
 import hmac
 import os
+import secrets
+import string
 
 _N, _R, _P, _DKLEN = 2 ** 14, 8, 1, 32
+_KEY_ALPHABET = string.ascii_letters + string.digits
+REDACTED = "<redacted>"
 
 
 def hash_key(key: str) -> str:
@@ -35,6 +39,21 @@ def verify_key(key: str, stored: str | None) -> bool:
     except (ValueError, binascii.Error):
         return False
     return hmac.compare_digest(actual, expected)
+
+
+def new_auth_key() -> str:
+    """A key for a box: 20 ASCII letters and digits (~119 bits). The box
+    gets it hex-encoded (40 characters, what Aura accepts) and sends the
+    decoded bytes back as its Basic Auth password, so they must be text."""
+    return "".join(secrets.choice(_KEY_ALPHABET) for _ in range(20))
+
+
+def redact_config(action: str, args: dict) -> dict:
+    """ChangeConfiguration args with an AuthorizationKey value hidden, for
+    events and logs."""
+    if action == "ChangeConfiguration" and isinstance(args, dict) and args.get("key") == "AuthorizationKey":
+        return {**args, "value": REDACTED}
+    return args
 
 
 def parse_basic_auth(header: str | None) -> tuple[str, str] | None:

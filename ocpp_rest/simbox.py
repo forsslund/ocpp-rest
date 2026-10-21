@@ -40,7 +40,8 @@ it reproduces (underlag §1-§3, §8):
 
 Extras for testing (SIMBOX_* env or SimBoxConfig):
 
-  * N connectors, HTTP Basic Auth, reconnect without BootNotification
+  * N connectors, HTTP Basic Auth (and a new AuthorizationKey over OCPP,
+    the Aura way, or a box that rejects or ignores it), reconnect without BootNotification
     (Dawn), resume with an in-flight transaction (SIMBOX_RESUME_TX=<id>: no
     StartTransaction, only MeterValues carrying the id -- a real Aura after a
     server restart)
@@ -116,6 +117,11 @@ class SimBoxConfig:
     url: str = "ws://127.0.0.1:9000/OCPP16"
     connectors: int = 2
     auth_key: str | None = None
+    # ChangeConfiguration(AuthorizationKey): "hex" = Aura (fw 155): a hex
+    # value is Accepted, its decoded bytes become the password, the socket is
+    # closed and the box reconnects with it; anything else Rejected.
+    # "rejected" = never; "ignored" = Accepted, and nothing changes.
+    authorization_key: str = "hex"
     skip_boot_on_reconnect: bool = False
     resume_tx: int | None = None
     resume_amps: float = 8.0
@@ -381,9 +387,30 @@ class SimBox(BaseChargePoint):
 
     @on(Action.change_configuration)
     async def on_change_configuration(self, key, value, **kw):
+        if key == "AuthorizationKey":
+            return self.change_authorization_key(value)
         # Accepted, stored, readable back -- and, like the real box for three
         # of four "obvious" keys, without any effect (underlag §2).
         self.runner.config_overrides[key] = value
+        return call_result.ChangeConfiguration(status="Accepted")
+
+    def change_authorization_key(self, value: str):
+        # Write-only: never stored in config_overrides, never read back.
+        mode = self.cfg.authorization_key
+        if mode == "ignored":
+            return call_result.ChangeConfiguration(status="Accepted")
+        try:
+            password = bytes.fromhex(value).decode("utf-8")
+        except ValueError:
+            password = None
+        if mode != "hex" or not password:
+            return call_result.ChangeConfiguration(status="Rejected")
+        self.cfg.auth_key = password
+
+        async def reconnect():
+            await asyncio.sleep(0.05)          # the .conf goes first
+            await self._connection.close(code=1001)
+        asyncio.create_task(reconnect())
         return call_result.ChangeConfiguration(status="Accepted")
 
     @on(Action.unlock_connector)

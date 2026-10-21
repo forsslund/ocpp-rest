@@ -97,6 +97,13 @@ class Settings:
     wire_log_retention_days: int = 90
     # An id_tag used in a REST start is auto-accepted for this long (§4.3).
     remote_start_grace_s: float = 120.0
+    # POST /chargers/{id}/auth/rotate: a box that accepted a new key and is
+    # still on the old connection this long later is disconnected, so it
+    # reconnects with the key (Aura does so by itself at once). A key not
+    # used within AUTH_KEY_CONFIRM_S is given up: the box is admitted on its
+    # id alone rather than locked out. 600 s covers Aura's ~3 min backoff.
+    auth_key_close_after_s: float = 30.0
+    auth_key_confirm_s: float = 600.0
 
     # --sim scenario.yaml / OCPP_REST_SIM: run simulated boxes in-process.
     sim_scenario: str | None = None
@@ -146,6 +153,8 @@ class Settings:
         s.wire_log_dir = e.get("WIRE_LOG_DIR") or s.wire_log_dir
         s.wire_log_retention_days = int(e.get("WIRE_LOG_RETENTION_DAYS", s.wire_log_retention_days))
         s.remote_start_grace_s = float(e.get("REMOTE_START_GRACE_S", s.remote_start_grace_s))
+        s.auth_key_close_after_s = float(e.get("AUTH_KEY_CLOSE_AFTER_S", s.auth_key_close_after_s))
+        s.auth_key_confirm_s = float(e.get("AUTH_KEY_CONFIRM_S", s.auth_key_confirm_s))
         s.sim_scenario = e.get("OCPP_REST_SIM") or None
         s.log_level = e.get("LOG_LEVEL", s.log_level)
         s.validate()
@@ -154,6 +163,8 @@ class Settings:
     def validate(self) -> None:
         if self.admission not in ("open", "closed"):
             raise ValueError("OCPP_ADMISSION must be open or closed")
+        if self.auth_key_confirm_s <= self.auth_key_close_after_s:
+            raise ValueError("AUTH_KEY_CONFIRM_S must be larger than AUTH_KEY_CLOSE_AFTER_S")
         if self.default_phases not in (1, 3) or self.safety_fallback_phases not in (1, 3):
             raise ValueError("phases must be 1 or 3")
         if self.safety_net and self.refresh_interval_s >= self.safety_window_s:

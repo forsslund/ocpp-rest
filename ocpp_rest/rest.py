@@ -130,6 +130,9 @@ def make_app(gw: Gateway, sim=None) -> web.Application:
         await gw.delete_chargepoint(request.match_info["id"])
         return respond({"deleted": request.match_info["id"]})
 
+    async def rotate_auth_key(request):
+        return respond(await gw.rotate_auth_key(request.match_info["id"], caller=caller(request)))
+
     async def start(request):
         body = await read_body(request)
         r = await gw.remote_start(request.match_info["id"], connector_id(request),
@@ -234,6 +237,7 @@ def make_app(gw: Gateway, sim=None) -> web.Application:
     r.add_get("/chargers/{id}", charger)
     r.add_put("/chargers/{id}", put_charger)
     r.add_delete("/chargers/{id}", delete_charger)
+    r.add_post("/chargers/{id}/auth/rotate", rotate_auth_key)
     r.add_post("/chargers/{id}/connectors/{n}/start", start)
     r.add_post("/chargers/{id}/connectors/{n}/stop", stop)
     r.add_put("/chargers/{id}/connectors/{n}/limit", limit)

@@ -31,6 +31,7 @@ EVENT_FIELDS: dict[str, tuple[str, ...]] = {
     "limit_expired": ("had_amps", "had_phases", "set_by", "now_amps", "now_phases"),
     "limit_divergence": ("issued_amps", "issued_phases", "measured", "verdict", "resends"),
     "command": ("action", "args", "result", "caller"),
+    "auth_key": ("change", "box_status"),
     "error": ("where", "message"),
 }
 

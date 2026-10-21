@@ -23,9 +23,10 @@ Scenario file:
         skip_boot_on_reconnect: true
         max_stack_level: 32
 
-Optional per box: connectors, auth_key, vendor, model, firmware,
-meter_interval (s, default 5), skip_boot_on_reconnect, max_stack_level,
-reconnect_delay (s, default 3). The simulator has no time acceleration:
+Optional per box: connectors, auth_key, authorization_key (how the box
+takes a key over OCPP: hex (default, Aura), rejected, ignored), vendor,
+model, firmware, meter_interval (s, default 5), skip_boot_on_reconnect,
+max_stack_level, reconnect_delay (s, default 3). The simulator has no time acceleration:
 it runs on the wall clock, like the gateway's TTLs and safety net.
 """
 from __future__ import annotations
@@ -40,7 +41,8 @@ from .simbox import SimBoxConfig, SimBoxRunner
 log = logging.getLogger("ocpp-rest.sim")
 
 BOX_KEYS = {
-    "connectors": int, "auth_key": str, "vendor": str, "model": str, "firmware": str,
+    "connectors": int, "auth_key": str, "authorization_key": str, "vendor": str, "model": str,
+    "firmware": str,
     "meter_interval": float, "skip_boot_on_reconnect": bool, "max_stack_level": int,
     "reconnect_delay": float,
 }

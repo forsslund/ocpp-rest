@@ -33,7 +33,8 @@ MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 
 _DT_COLS = frozenset({
     "ts", "created_at", "updated_at", "last_seen_at", "first_seen_at", "started_at", "stopped_at",
-    "last_meter_ts", "expires_at", "set_at", "sent_at", "changed_at", "applied_at"})
+    "last_meter_ts", "expires_at", "set_at", "sent_at", "changed_at", "applied_at",
+    "auth_key_pending_at"})
 _BOOL_COLS = frozenset({"allowed", "claimed", "learned", "authorized"})
 _JSON_COLS = frozenset({"boot", "capabilities", "data", "chargepoint_ids"})
 
