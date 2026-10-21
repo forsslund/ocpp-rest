@@ -1,5 +1,5 @@
 """The raw wire log as files (architecture §4.3): every OCPP message, both
-directions, exactly as sent or received, in
+directions, as sent or received, in
 
     <WIRE_LOG_DIR>/<chargepoint>/<YYYY-MM-DD>.jsonl      (UTC date)
 
@@ -8,8 +8,9 @@ tests/fixtures/:
 
     {"ts": "2026-08-26T09:09:15.901677+00:00", "cp": "SIM-AURA-6", "dir": "in", "msg": "[2,\\"...\\",...]"}
 
-It is data for debugging hardware, not state: nothing reads it back except
-GET /wire and people with `grep`/`jq`. Files older than
+A box's AuthorizationKey is never written (`redact`); everything else is
+verbatim. It is data for debugging hardware, not state: nothing reads it
+back except GET /wire and people with `grep`/`jq`. Files older than
 WIRE_LOG_RETENTION_DAYS are deleted by the hourly prune.
 
 Appends are synchronous on the event loop: one small buffered write per
@@ -23,6 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, unquote
 
+from .auth import redact_config
 from .util import parse_ts
 
 log = logging.getLogger("ocpp-rest.wire")
@@ -36,6 +38,22 @@ def dir_name(cp_id: str) -> str:
     return quote(cp_id, safe="-_~").replace(".", "%2E")
 
 
+def redact(message: str) -> str:
+    """A ChangeConfiguration of AuthorizationKey with its value hidden; every
+    other message unchanged."""
+    if "AuthorizationKey" not in message:
+        return message
+    try:
+        msg = json.loads(message)
+    except ValueError:
+        return message
+    if isinstance(msg, list) and len(msg) == 4 and msg[0] == 2:
+        redacted = redact_config(msg[2], msg[3])
+        if redacted is not msg[3]:
+            return json.dumps([*msg[:3], redacted])
+    return message
+
+
 class WireLog:
     def __init__(self, directory: str, retention_days: int):
         self.dir = Path(directory)
@@ -47,7 +65,7 @@ class WireLog:
     def append(self, ts: datetime, cp_id: str, direction: str, message: str) -> None:
         ts = ts.astimezone(timezone.utc)
         path = self.path_for(cp_id, ts.date())
-        line = json.dumps({"ts": ts.isoformat(), "cp": cp_id, "dir": direction, "msg": message})
+        line = json.dumps({"ts": ts.isoformat(), "cp": cp_id, "dir": direction, "msg": redact(message)})
         try:
             with path.open("a", encoding="utf-8") as f:
                 f.write(line + "\n")

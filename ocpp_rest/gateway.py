@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from ocpp.exceptions import OCPPError
 from ocpp.v16 import call
 
-from .auth import hash_key, parse_basic_auth, verify_key
+from .auth import hash_key, new_auth_key, parse_basic_auth, redact_config, verify_key
 from .config import Settings
 from .events import Events
 from .store import Store
@@ -190,14 +190,20 @@ class Gateway:
                                    path=path, admitted=True, reason=None)
         if not row["allowed"]:
             return await refuse(404, "unknown charge point", "not_allowed")
-        if row["auth_key_hash"]:
+        if row["auth_key_hash"] or row["auth_key_pending_hash"]:
             creds = parse_basic_auth(auth_header)
-            if creds is None or not verify_key(creds[1], row["auth_key_hash"]):
+            if (creds is not None and row["auth_key_pending_hash"]
+                    and verify_key(creds[1], row["auth_key_pending_hash"])):
+                # The box uses the key it was given: from now on it is the key.
+                await self.store.activate_pending_auth_key(cp_id, self.now())
+                log.info("%s: connected with its new authorization key -- now required", cp_id)
+                await self.events.emit("auth_key", cp_id, change="active")
+            elif row["auth_key_hash"] and (creds is None or not verify_key(creds[1], row["auth_key_hash"])):
                 log.warning("%s: basic auth failed from %s", cp_id, remote_address)
                 await self.events.emit("error", cp_id, where="handshake",
                                        message=f"basic auth failed from {remote_address}")
                 return 401, "authentication required"
-            if creds[0] != cp_id:
+            if creds is not None and creds[0] != cp_id:
                 # Profile 1 says username = charge point id; the password is
                 # what actually proves identity, so only warn.
                 log.warning("%s: basic auth username %r differs from charge point id", cp_id, creds[0])
@@ -276,6 +282,7 @@ class Gateway:
         return dict(getattr(result, "__dict__", {}) or {})
 
     async def _command(self, cp, action: str, payload, args: dict, caller: str) -> dict:
+        args = redact_config(action, args)
         try:
             result = await self.call(cp, payload)
         except GatewayError as e:
@@ -624,10 +631,20 @@ class Gateway:
     # --- admission management (REST) ---------------------------------------
 
     @staticmethod
-    def chargepoint_json(row: dict) -> dict:
+    def auth_key_json(row: dict) -> dict:
+        """`auth_key_status`: none (admitted on its id), pending (the box was given a
+        key and has not connected with it yet; the old requirement, if any,
+        still holds) or active (the key is required)."""
+        state = ("pending" if row.get("auth_key_pending_hash")
+                 else "active" if row.get("auth_key_hash") else "none")
+        return {"has_auth_key": bool(row.get("auth_key_hash")), "auth_key_status": state,
+                "auth_key_pending_since": row.get("auth_key_pending_at")}
+
+    @classmethod
+    def chargepoint_json(cls, row: dict) -> dict:
         return {"id": row["id"], "name": row.get("name"), "allowed": row.get("allowed", True),
                 "claimed": row.get("claimed", False),
-                "has_auth_key": bool(row.get("auth_key_hash")),
+                **cls.auth_key_json(row),
                 "remote_address": row.get("remote_address"),
                 "first_seen_at": row.get("first_seen_at"), "last_seen_at": row.get("last_seen_at"),
                 "created_at": row.get("created_at"), "updated_at": row.get("updated_at")}
@@ -650,9 +667,70 @@ class Gateway:
                 raise GatewayError("auth_key must be a string or null")
             kwargs["auth_key_hash"] = hash_key(key) if key else None
         row = await self.store.upsert_chargepoint(cp_id, self.now(), **kwargs)
+        if "auth_key_hash" in kwargs:
+            await self.events.emit("auth_key", cp_id, change="set" if kwargs["auth_key_hash"] else "cleared")
         if not row["allowed"]:
             await self.close_connection(cp_id, "admission revoked")
         return self.chargepoint_json(row)
+
+    async def rotate_auth_key(self, cp_id: str, caller: str = "rest") -> dict:
+        """Give the box a new key over OCPP (security profile 1 without anyone
+        typing a key). The key is generated here and never leaves the gateway
+        except to the box; only its hash is stored.
+
+        The pending hash is stored *before* the ChangeConfiguration: Aura
+        closes the socket and reconnects with the new key at once, and that
+        handshake must find it. A definite no from the box drops it again; a
+        timeout keeps it, since the box may have taken the key. Admission
+        makes it the key on the first handshake that uses it, and
+        `release_stale_auth_keys` gives up on it after AUTH_KEY_CONFIRM_S."""
+        cp = await self.require_connection(cp_id)
+        key = new_auth_key()
+        await self.store.set_pending_auth_key(cp_id, hash_key(key), self.now())
+        args = {"key": "AuthorizationKey", "value": key.encode("ascii").hex()}
+        try:
+            r = await self._command(cp, "ChangeConfiguration", call.ChangeConfiguration(**args),
+                                    args, caller)
+            box_status = str(r.get("status"))
+        except GatewayError as e:
+            if e.status != 504:
+                await self.store.set_pending_auth_key(cp_id, None, self.now())
+            await self.events.emit("auth_key", cp_id, change="rejected" if e.status != 504 else "pending",
+                                   box_status=f"error: {e}")
+            raise
+        if box_status != "Accepted":
+            await self.store.set_pending_auth_key(cp_id, None, self.now())
+            await self.events.emit("auth_key", cp_id, change="rejected", box_status=box_status)
+        else:
+            log.info("%s: accepted a new authorization key; waiting for it to reconnect with it", cp_id)
+            await self.events.emit("auth_key", cp_id, change="pending", box_status=box_status)
+            self.spawn(self._reconnect_for_key(cp), name=f"reconnect_for_key:{cp_id}")
+        row = await self.require_chargepoint(cp_id)
+        return {"box_status": box_status, **self.auth_key_json(row)}
+
+    async def _reconnect_for_key(self, cp) -> None:
+        """A box that took the key but stays on the old connection would only
+        use it at its next reconnect; make that happen now."""
+        await asyncio.sleep(self.settings.auth_key_close_after_s)
+        if self.connections.get(cp.id) is cp:
+            row = await self.store.get_chargepoint(cp.id)
+            if row and row["auth_key_pending_hash"]:
+                log.info("%s: still on the old connection -- closing it so it uses the new key", cp.id)
+                await cp.close("reconnect with the new authorization key")
+
+    async def release_stale_auth_keys(self) -> int:
+        """A box that has not connected with its new key within
+        AUTH_KEY_CONFIRM_S may have stored it wrongly and be locked out. Drop
+        every key requirement for it: admitted on its id alone beats offline,
+        and the `auth_key` event says so."""
+        now = self.now()
+        ids = await self.store.release_stale_auth_keys(
+            now - timedelta(seconds=self.settings.auth_key_confirm_s), now)
+        for cp_id in ids:
+            log.warning("%s: never connected with its new authorization key -- key requirement "
+                        "released, admitted on its id alone", cp_id)
+            await self.events.emit("auth_key", cp_id, change="released")
+        return len(ids)
 
     async def delete_chargepoint(self, cp_id: str) -> None:
         if not await self.store.delete_chargepoint(cp_id):
@@ -765,6 +843,8 @@ class Gateway:
             self._bg.append(asyncio.create_task(
                 self._loop(self.refresh_profiles, self.refresh_tick_s(), "refresh")))
         self._bg.append(asyncio.create_task(self._loop(self.prune_wire_log, 3600, "wire_prune")))
+        self._bg.append(asyncio.create_task(
+            self._loop(self.release_stale_auth_keys, s.expiry_check_interval_s, "auth_key_release")))
 
     async def stop_background(self) -> None:
         for t in self._bg:
@@ -864,6 +944,7 @@ class Gateway:
             "name": row.get("name"),
             "allowed": row.get("allowed", True),
             "claimed": row.get("claimed", False),
+            **self.auth_key_json(row),
             "connected": cp is not None,
             "responsive": bool(cp and cp.responsive),
             "silence_s": round(cp.silence(), 1) if cp else None,

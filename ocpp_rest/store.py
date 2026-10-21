@@ -34,7 +34,8 @@ class Store:
     async def upsert_chargepoint(self, cp_id: str, now: datetime, *, name=_UNSET,
                                  allowed=_UNSET, auth_key_hash=_UNSET) -> dict:
         """Insert or update from PUT /chargers/{id}; fields left unset keep
-        their stored value. A PUT is the claim (§4.2): claimed is always set."""
+        their stored value. A PUT is the claim (§4.2): claimed is always set.
+        Setting auth_key_hash drops a pending key."""
         return await self.db.fetchone(
             """
             INSERT INTO chargepoints (id, name, allowed, claimed, auth_key_hash, created_at, updated_at)
@@ -43,6 +44,8 @@ class Store:
               name          = CASE WHEN :set_name    THEN excluded.name          ELSE chargepoints.name END,
               allowed       = CASE WHEN :set_allowed THEN excluded.allowed       ELSE chargepoints.allowed END,
               auth_key_hash = CASE WHEN :set_hash    THEN excluded.auth_key_hash ELSE chargepoints.auth_key_hash END,
+              auth_key_pending_hash = CASE WHEN :set_hash THEN NULL ELSE chargepoints.auth_key_pending_hash END,
+              auth_key_pending_at   = CASE WHEN :set_hash THEN NULL ELSE chargepoints.auth_key_pending_at END,
               claimed       = 1,
               updated_at    = excluded.updated_at
             RETURNING *
@@ -52,6 +55,27 @@ class Store:
              "allowed": True if allowed is _UNSET else bool(allowed), "set_allowed": allowed is not _UNSET,
              "hash": None if auth_key_hash is _UNSET else auth_key_hash,
              "set_hash": auth_key_hash is not _UNSET})
+
+    async def set_pending_auth_key(self, cp_id: str, key_hash: str | None, now: datetime | None) -> None:
+        await self.db.execute(
+            "UPDATE chargepoints SET auth_key_pending_hash = ?, auth_key_pending_at = ?, updated_at = ? "
+            "WHERE id = ?", (key_hash, now if key_hash else None, now, cp_id))
+
+    async def activate_pending_auth_key(self, cp_id: str, now: datetime) -> None:
+        await self.db.execute(
+            "UPDATE chargepoints SET auth_key_hash = auth_key_pending_hash, auth_key_pending_hash = NULL, "
+            "auth_key_pending_at = NULL, updated_at = ? WHERE id = ? AND auth_key_pending_hash IS NOT NULL",
+            (now, cp_id))
+
+    async def release_stale_auth_keys(self, older_than: datetime, now: datetime) -> list[str]:
+        """Drop every key of boxes whose pending key was not used in time;
+        returns their ids."""
+        rows = await self.db.fetch(
+            "UPDATE chargepoints SET auth_key_hash = NULL, auth_key_pending_hash = NULL, "
+            "auth_key_pending_at = NULL, updated_at = ? "
+            "WHERE auth_key_pending_hash IS NOT NULL AND auth_key_pending_at < ? RETURNING id",
+            (now, older_than))
+        return [r["id"] for r in rows]
 
     async def admit_unknown_chargepoint(self, cp_id: str, remote_address, now: datetime) -> dict:
         """Open admission: the row an unknown box gets when it first connects."""

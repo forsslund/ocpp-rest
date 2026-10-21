@@ -94,6 +94,8 @@ curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/plug -d '{"max_amps":
 | `EXPIRY_CHECK_INTERVAL_S` | `5` | TTL sweep interval |
 | `WIRE_LOG_RETENTION_DAYS` | `90` | wire log day files older than this are deleted hourly |
 | `REMOTE_START_GRACE_S` | `120` | an `id_tag` used in a REST start is auto-accepted this long |
+| `AUTH_KEY_CLOSE_AFTER_S` | `30` | after `auth/rotate`, a box still on its old connection this long is disconnected so it reconnects with the new key |
+| `AUTH_KEY_CONFIRM_S` | `600` | a new key not used in a handshake within this long is given up: every key requirement for the box is dropped (`auth_key {change: "released"}`) |
 | `LOG_LEVEL` | `INFO` | |
 
 ## REST API
@@ -109,8 +111,9 @@ request: `X-Caller` (recorded in `command` events) and `Idempotency-Key`
 |---|---|---|
 | GET | `/health` | `{ok, version, chargers_connected, db_ok, started_at}` — 503 when the database is unreachable |
 | GET | `/chargers` | every row of `ocpp.chargepoints` merged with live state (shape in ARCHITECTURE §4.4). `?claimed=false` lists the boxes that connected on their own and nobody has claimed yet |
-| GET | `/chargers/{id}` | one; 404 if unknown. Offline boxes keep `boot`, `remote_address`, `first_seen_at`, `last_seen_at` and the last known `connectors` |
-| PUT | `/chargers/{id}` | `{name?, allowed?, auth_key?}` — upsert admission **and claim** (`claimed: true`, always). `auth_key` is scrypt-hashed, never returned (`has_auth_key`); `null` clears it. `allowed:false` closes a live connection. Idempotent |
+| GET | `/chargers/{id}` | one; 404 if unknown. Offline boxes keep `boot`, `remote_address`, `first_seen_at`, `last_seen_at` and the last known `connectors`. Key fields as in `auth/rotate`: `auth_key_status` is `none`, `pending` or `active` |
+| PUT | `/chargers/{id}` | `{name?, allowed?, auth_key?}` — upsert admission **and claim** (`claimed: true`, always). `auth_key` is scrypt-hashed, never returned (`has_auth_key`); `null` clears it; either drops a pending key. `allowed:false` closes a live connection. Idempotent |
+| POST | `/chargers/{id}/auth/rotate` | give the connected box a new key over OCPP (see *Keys over OCPP*). → `{box_status, has_auth_key, auth_key_status, auth_key_pending_since}`; 409 if not connected. The key is never returned |
 | DELETE | `/chargers/{id}` | forget the box; a live connection is closed. In `open` mode it is re-admitted unclaimed the next time it connects; in `closed` mode it gets 404 |
 | POST | `/chargers/{id}/connectors/{n}/start` | `{id_tag?, amps?, phases?, ttl_s?}` → `RemoteStartTransaction`. `amps` is stored as the desired limit. `id_tag` defaults to `OCPP-REST` and is auto-accepted for `REMOTE_START_GRACE_S` |
 | POST | `/chargers/{id}/connectors/{n}/stop` | `RemoteStopTransaction` on the active transaction; 409 if none |
@@ -173,8 +176,35 @@ id is itself the signal. In both modes `allowed: false` means 404
 
 A plain HTTP request (no `Upgrade: websocket`) gets 426 before admission and leaves no row and no event: on a public host, scanners probe every path within minutes of a certificate appearing.
 
-Per-box Basic Auth (`auth_key`) is opt-in and set at claim time, so "does it
-connect at all?" never competes with "is the key right?".
+Per-box Basic Auth is opt-in and comes after the claim, so "does it connect
+at all?" never competes with "is the key right?". Either set a key the box
+already has (`PUT {auth_key}`), or let the gateway give it one:
+
+### Keys over OCPP
+
+`POST /chargers/{id}/auth/rotate` generates a key (20 ASCII letters and
+digits), stores its hash as *pending* and sends the box
+`ChangeConfiguration(AuthorizationKey, hex(key))`, the encoding Aura takes
+(see the hardware notes). Nobody types or sees the key: it exists in the
+gateway's memory and in the box, and only its scrypt hash is stored. The
+event log and the wire files show `"<redacted>"` instead of the value, also
+for a `ChangeConfiguration` of `AuthorizationKey` sent through the raw
+endpoint.
+
+- `Rejected`, `NotSupported` or a CALLERROR: the pending key is dropped and
+  nothing changes (`auth_key {change: "rejected"}`).
+- `Accepted`: `auth_key {change: "pending"}`. Admission now accepts the new
+  key besides the old one (or, with no old key, any handshake). Aura closes
+  the socket and reconnects with the key at once; a box still on the old
+  connection after `AUTH_KEY_CLOSE_AFTER_S` is disconnected. The first
+  handshake with the new key makes it *the* key (`change: "active"`), and
+  from then on it is required.
+- No handshake with the new key within `AUTH_KEY_CONFIRM_S`: the box may
+  have stored it wrongly and would be locked out, so every key requirement
+  for it is dropped (`change: "released"`) and it is admitted on its id
+  alone. Fail open and say so, rather than a dark station; rotate again or
+  investigate.
+- A timeout leaves the key pending, since the box may have taken it.
 
 ### Authorization
 
@@ -208,7 +238,8 @@ present (`null` when unknown).
 | `limit_verification` | `{old_verdict, verdict, detail, issued_amps, issued_phases, measured}` — on every verdict change (`pending` excluded) |
 | `limit_expired` | `{had_amps, had_phases, set_by, now_amps, now_phases}` |
 | `limit_divergence` | `{issued_amps, issued_phases, measured, verdict, resends}` |
-| `command` | `{action, args, result, caller}` — every REST-initiated OCPP call (start/stop/unlock/raw), and the gateway's own `TriggerMessage` after a limit change (`caller: "ocpp-rest"`, with `connector_id` and `transaction_id`; a rejection or timeout shows in `result` and has no other effect); limits are covered by `limit_sent` |
+| `command` | `{action, args, result, caller}` — an `AuthorizationKey` value in `args` is `"<redacted>"`; every REST-initiated OCPP call (start/stop/unlock/raw), and the gateway's own `TriggerMessage` after a limit change (`caller: "ocpp-rest"`, with `connector_id` and `transaction_id`; a rejection or timeout shows in `result` and has no other effect); limits are covered by `limit_sent` |
+| `auth_key` | `{change, box_status}` — `change` ∈ `pending` (the box accepted a new key from `auth/rotate`), `rejected` (it did not; `box_status` says how), `active` (it connected with the new key, which is now required), `released` (it did not within `AUTH_KEY_CONFIRM_S`; no key is required any more), `set`, `cleared` (`PUT auth_key`) |
 | `error` | `{where, message}` — failed handshake auth, failed `GetConfiguration`, connector error codes |
 
 Consumers poll `GET /events?since=<cursor>` and are idempotent on `seq`.
@@ -240,7 +271,9 @@ boxes:
     auth_key: secret        # optional: the box sends Basic Auth; claim it with the same auth_key
 ```
 
-Optional keys per box: `connectors`, `auth_key`, `vendor`, `model`,
+Optional keys per box: `connectors`, `auth_key`, `authorization_key` (how
+the box takes a key over OCPP: `hex`, the default and Aura's way,
+`rejected` or `ignored`), `vendor`, `model`,
 `firmware`, `meter_interval` (s, default 5), `skip_boot_on_reconnect`,
 `max_stack_level`, `reconnect_delay` (s, default 3); unknown keys are an
 error. There is no time acceleration: the simulator, the TTLs and the safety
@@ -445,11 +478,12 @@ ocpp.example.com {
 }
 ```
 
-Set `OCPP_REST_API_KEY` and, when you claim a charge point, an `auth_key`
-(`PUT /chargers/{id}`) equal to the `AuthorizationKey` configured in the box
-(OCPP security profile 1: Basic Auth over TLS). A box without `auth_key` is
-admitted on its id alone (profile 0) — fine while commissioning, not
-afterwards. A public endpoint runs `open` by default; the two limits keep
+Set `OCPP_REST_API_KEY`, and give every claimed charge point a key once it
+is connected over `wss://` (OCPP security profile 1: Basic Auth over TLS):
+`POST /chargers/{id}/auth/rotate`, or `PUT {auth_key}` with the
+`AuthorizationKey` configured in the box. A box without a key is admitted on
+its id alone (profile 0) — fine while commissioning, not afterwards. Over
+plain `ws://` the key would cross the network in the clear. A public endpoint runs `open` by default; the two limits keep
 strangers to a bounded list of unclaimed rows, and `OCPP_ADMISSION=closed` is
 there if you want none at all.
 Systemd or pm2 (`ecosystem.config.js`) keeps it running; the process is
@@ -503,9 +537,8 @@ reconnect backoff, so deploy rarely.
   here ("basic auth failed": the password is read as UTF-8); a key whose
   bytes are ASCII letters and digits, sent as its hex encoding, with the
   plain key as `auth_key`, connected. So: pick an ASCII key, send
-  `hex(key)` to the box, claim with `key`. The admin page's "Authorization
-  key" field is the same setting. `ChangeConfiguration` and the wire files
-  log the value as sent; redact it before real keys go out this way.
+  `hex(key)` to the box, claim with `key`; `auth/rotate` does exactly this.
+  The admin page's "Authorization key" field is the same setting.
 
 ## Testing
 
@@ -571,8 +604,8 @@ DATABASE_PATH=./ocpp-rest.sqlite3 OCPP_PORTS=9000,8011 REST_PORT=8080 \
    should be there with `remote_address`, `first_seen_at`, `boot` and its
    connectors, or `/events` shows why not (`unknown_chargepoint` with
    `admitted: false` and a `reason`). Check `capabilities` and `responsive`.
-2. Claim it: `PUT /chargers/SIM-AURA-6 {"name":"SBG-6"}` (add `auth_key`
-   once the box has an `AuthorizationKey` and talks `wss://`).
+2. Claim it: `PUT /chargers/SIM-AURA-6 {"name":"SBG-6"}`. Once it talks
+   `wss://`, `POST /chargers/SIM-AURA-6/auth/rotate` gives it a key.
 3. Push a tag: `PUT /authorizations/LABB {}`. Start: `POST …/connectors/1/start
    {"id_tag":"LABB","amps":16,"phases":3,"ttl_s":0}`. Watch `limit_sent`,
    then `meter_values` and the verdict in `GET /chargers/{id}`.
@@ -603,7 +636,7 @@ ocpp_rest/
   wirelog.py      wire log files: append, read for GET /wire, retention
   events.py       event catalogue and emitter
   verify.py       MeterValues parsing and verdicts
-  auth.py         scrypt hashing, Basic/Bearer parsing
+  auth.py         scrypt hashing, Basic/Bearer parsing, key generation and redaction
   rest.py         aiohttp routes (+ /sim in sim mode)
   config.py       Settings from env
   sim.py          --sim: scenario file, in-process simulated boxes
