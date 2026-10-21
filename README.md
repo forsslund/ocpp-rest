@@ -807,6 +807,7 @@ ocpp_rest/
   sim.py          --sim: scenario file, in-process simulated boxes
   simbox.py       simulated charge point (importable)
   migrations/     0001_initial.sql (SQLite)
+openapi.yaml      OpenAPI 3.1 description of the REST API and event log (tests/test_openapi.py checks it against the code)
 tools/simbox.py   command-line entry for the simulator
 examples/sim.yaml example scenario
 web/index.html    status page

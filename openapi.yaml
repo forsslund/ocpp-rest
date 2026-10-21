@@ -1,0 +1,2437 @@
+openapi: 3.1.0
+info:
+  title: ocpp-rest
+  version: 0.3.0
+  summary: OCPP 1.6J to REST gateway with an append-only event log.
+  description: |
+    Machine-readable description of ocpp-rest's REST API and event log.
+
+    **The README's "REST API" and "Event log" sections are the contract.**
+    This file describes the same contract as the code actually behaves; where
+    the two differ, this file follows the code and the difference is listed in
+    the pull request that added it. `tests/test_openapi.py` fails when a route
+    exists in the app but not here (or the other way round), when an event
+    type or its `data` fields differ from `ocpp_rest/events.py`, or when real
+    responses stop matching the schemas below.
+
+    Conventions (README, "REST API"):
+
+    - Everything is JSON. Errors from the handlers are `{"error": "..."}`. A
+      CALLERROR from the box is `502` with the box's error text, a box that
+      does not answer within `CALL_TIMEOUT` is `504`, a known but
+      disconnected box is `409`, an unknown id is `404`.
+    - Paths that match no route answer with aiohttp's own plain-text
+      `404: Not Found`, and a known path with the wrong method with
+      `405: Method Not Allowed` (also `text/plain`). Every `GET` also
+      answers `HEAD`.
+    - `{id}` is the OCPP charge point id, `{n}` a connector `1..N`, never 0.
+    - A request body, where one is read, must be a JSON object or empty; an
+      empty body is `{}`. The `Content-Type` header is not checked.
+    - Timestamps are ISO 8601 in UTC (`2026-10-21T18:01:30.464502+00:00`),
+      except values passed through from the box as it sent them (noted).
+    - Optional headers on every request: `X-Caller` (recorded in `command`
+      and `admission` events, the default `set_by` of a limit) and
+      `Idempotency-Key` (accepted and logged, not yet enforced).
+    - Authentication: when `OCPP_REST_API_KEY` is set, every path except
+      `/health` and `/` (`PUBLIC_PATHS` in `ocpp_rest/rest.py`) requires
+      `Authorization: Bearer <OCPP_REST_API_KEY>`, else `401
+      {"error": "unauthorized"}`; this check also runs before the 404/405
+      of unmatched paths. When the variable is unset there is no
+      authentication at all (the gateway warns at startup).
+    - The `/sim` paths (tag `sim`, `x-sim-only: true`) exist only when the
+      gateway runs with `--sim scenario.yaml` (or `OCPP_REST_SIM`); otherwise
+      they are plain-text 404.
+
+    The event log (`GET /events?since=`) is the primary integration
+    contract; see the `Event` schema.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Default `REST_HOST`/`REST_PORT`. Behind a reverse proxy the REST API is often mounted under a prefix such as `/api/`.
+security:
+  - bearerAuth: []
+tags:
+  - name: health
+    description: Liveness and the status page. Public (no bearer key).
+  - name: admission
+    description: Open/closed admission and the admission window (README, "Admission window").
+  - name: chargers
+    description: Charge points, claiming, keys over OCPP.
+  - name: connectors
+    description: Start, stop, limits and unlock per connector.
+  - name: ocpp
+    description: Raw OCPP calls, for debugging.
+  - name: transactions
+  - name: authorizations
+    description: The tag list that `Authorize` and `StartTransaction` are answered from.
+  - name: events
+    description: The append-only event log.
+  - name: wire
+    description: The raw OCPP wire log, read from the day files.
+  - name: sim
+    description: Driver endpoints of `--sim` mode. Present only when the gateway runs a scenario.
+
+paths:
+  /:
+    get:
+      tags: [health]
+      operationId: statusPage
+      summary: Status page
+      description: A small HTML status page for debugging (`web/index.html`). Public.
+      security: []
+      responses:
+        '200':
+          description: The page.
+          content:
+            text/html:
+              schema:
+                type: string
+        '404':
+          $ref: '#/components/responses/RouteNotFound'
+
+  /health:
+    get:
+      tags: [health]
+      operationId: getHealth
+      summary: Health
+      description: Public. `503` (same shape, `ok` and `db_ok` false) when the database is unreachable.
+      security: []
+      responses:
+        '200':
+          description: Healthy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                ok: true
+                version: 0.3.0
+                chargers_connected: 1
+                db_ok: true
+                started_at: '2026-10-21T18:01:30.456881+00:00'
+        '503':
+          description: The database is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+
+  /admission:
+    get:
+      tags: [admission]
+      operationId: getAdmission
+      summary: Admission mode and window
+      parameters:
+        - $ref: '#/components/parameters/XCaller'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: The admission state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Admission'
+              examples:
+                closedWithWindow:
+                  value:
+                    default: closed
+                    effective: open
+                    window: {until: '2026-10-21T18:16:30.000000+00:00', remaining_s: 899.9}
+                    window_max_s: 3600.0
+                open:
+                  value: {default: open, effective: open, window: null, window_max_s: 3600.0}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /admission/open:
+    post:
+      tags: [admission]
+      operationId: openAdmission
+      summary: Open an admission window
+      description: |
+        Closed mode only: admit unknown ids (and unclaimed rows) exactly as in
+        open mode, spam limits included, until `now + for_s`. Opening an open
+        window moves its end, either way. The window is one deadline in
+        memory; a restart closes it. Emits `admission {change: "opened"}`.
+      parameters:
+        - $ref: '#/components/parameters/XCaller'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdmissionOpenRequest'
+            example: {for_s: 900}
+      responses:
+        '200':
+          description: The window is open.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Admission'
+        '400':
+          description: '`for_s` missing, not a number (booleans included), or not in `0 < for_s <= OCPP_ADMISSION_WINDOW_MAX_S`; or the body is not a JSON object.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {error: 'body must contain "for_s" (seconds)'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: The gateway runs `OCPP_ADMISSION=open`; a window changes nothing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {error: 'admission is open already (OCPP_ADMISSION=open); a window changes nothing'}
+
+  /admission/close:
+    post:
+      tags: [admission]
+      operationId: closeAdmission
+      summary: Close the admission window now
+      description: 'Idempotent. Emits `admission {change: "closed"}` only if a window was open.'
+      parameters:
+        - $ref: '#/components/parameters/XCaller'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: The window is closed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdmissionClosed'
+              example: {default: closed, effective: closed, window: null, window_max_s: 3600.0, closed: true}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /chargers:
+    get:
+      tags: [chargers]
+      operationId: listChargers
+      summary: All charge points with live state
+      description: |
+        Every stored charge point merged with live state. Without `claimed`, a
+        connected box that has no row is listed too.
+      parameters:
+        - name: claimed
+          in: query
+          description: '`1`, `true` or `yes` (any case) lists claimed boxes only; any other non-empty value lists unclaimed boxes only (`claimed=false`: the boxes that connected on their own and nobody has claimed yet). Absent or empty: all.'
+          schema:
+            type: string
+          example: 'false'
+        - $ref: '#/components/parameters/XCaller'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: The charge points, ordered by id.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [chargers]
+                properties:
+                  chargers:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Charger'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /chargers/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ChargerId'
+      - $ref: '#/components/parameters/XCaller'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    get:
+      tags: [chargers]
+      operationId: getCharger
+      summary: One charge point with live state
+      description: Offline boxes keep `boot`, `remote_address`, `first_seen_at`, `last_seen_at` and the last known `connectors`.
+      responses:
+        '200':
+          description: The charge point.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Charger'
+              example:
+                id: SIM-AURA-1
+                name: Sim 1
+                allowed: true
+                claimed: true
+                has_auth_key: false
+                auth_key_status: none
+                auth_key_pending_since: null
+                connected: true
+                responsive: true
+                silence_s: 0.1
+                connected_at: '2026-10-21T18:01:30.464875+00:00'
+                remote_address: 127.0.0.1
+                first_seen_at: '2026-10-21T18:01:30.464300+00:00'
+                last_seen_at: '2026-10-21T18:01:30.521361+00:00'
+                boot:
+                  charge_point_model: AURA
+                  charge_point_vendor: Charge Amps
+                  charge_point_serial_number: SIM-AURA-1
+                  firmware_version: 155-sim
+                  meter_type: ATM90E32AS
+                capabilities:
+                  NumberOfConnectors: '2'
+                  ChargeProfileMaxStackLevel: '7'
+                  SupportedFeatureProfiles: Core,FirmwareManagement,LocalAuthListManagement,RemoteTrigger,SmartCharging
+                  _total_keys: 16
+                box_status: Available
+                connectors:
+                  - connector: 1
+                    status: Charging
+                    error_code: NoError
+                    status_ts: '2026-10-21T18:01:32.026318+00:00'
+                    transaction:
+                      id: 1
+                      id_tag: LABB
+                      started_at: '2026-10-21T18:01:32+00:00'
+                      learned: false
+                      meter_start_wh: 24476000
+                      authorized: true
+                    amps: {L1: 9.6, L2: 0.0, L3: 0.0}
+                    voltage: {L1: 230.1, L2: 230.4, L3: 229.8}
+                    power_w: 2209.0
+                    energy_wh: 24476003
+                    energy_session_wh: 3
+                    meter_ts: '2026-10-21T18:01:35Z'
+                    desired_limit:
+                      amps: 10.0
+                      phases: 1
+                      ttl_s: 300
+                      expires_at: '2026-10-21T18:06:34.024393+00:00'
+                      set_by: rest
+                      reason: demo
+                      set_at: '2026-10-21T18:01:34.024400+00:00'
+                    issued_limit:
+                      amps: 10.0
+                      phases: 1
+                      transaction_id: 1
+                      profile_id: 101
+                      stack_level: 7
+                      sent_at: '2026-10-21T18:01:34.030000+00:00'
+                      changed_at: '2026-10-21T18:01:34.030000+00:00'
+                      box_status: Accepted
+                      safety_window_s: 900
+                      reason: demo
+                    verification: {verdict: ok, detail: '9.6 A of 10 A, 1 phase(s)'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/UnknownChargePoint'
+    put:
+      tags: [chargers]
+      operationId: putCharger
+      summary: Upsert admission and claim
+      description: |
+        Creates or updates the row and **claims** it (`claimed: true`, always).
+        Idempotent. `allowed: false` closes a live connection. `auth_key` is
+        scrypt-hashed and never returned (`has_auth_key`); `null` (or an empty
+        string) clears it and a pending key, which is always allowed; a key
+        while one is pending is `409`. Setting or clearing a key emits
+        `auth_key {change: "set" | "cleared"}`.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChargerPutRequest'
+            example: {name: Sim 1}
+      responses:
+        '200':
+          description: The stored row (not the live snapshot).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChargePointRow'
+              example:
+                id: SIM-AURA-1
+                name: Sim 1
+                allowed: true
+                claimed: true
+                has_auth_key: false
+                auth_key_status: none
+                auth_key_pending_since: null
+                remote_address: 127.0.0.1
+                first_seen_at: '2026-10-21T18:01:30.464300+00:00'
+                last_seen_at: '2026-10-21T18:01:30.521361+00:00'
+                created_at: '2026-10-21T18:01:30.464300+00:00'
+                updated_at: '2026-10-21T18:01:31.964994+00:00'
+        '400':
+          description: '`auth_key` is neither a string nor null, or the body is not a JSON object.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: A key was given while one is pending.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {error: 'SIM-AURA-1 has a key pending; set auth_key null to drop every key'}
+    delete:
+      tags: [chargers]
+      operationId: deleteCharger
+      summary: Forget a charge point
+      description: A live connection is closed. In `open` mode the box is re-admitted unclaimed the next time it connects; in `closed` mode it gets 404.
+      responses:
+        '200':
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted]
+                properties:
+                  deleted:
+                    type: string
+                    description: The charge point id.
+              example: {deleted: SIM-AURA-1}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/UnknownChargePoint'
+
+  /chargers/{id}/auth/rotate:
+    parameters:
+      - $ref: '#/components/parameters/ChargerId'
+      - $ref: '#/components/parameters/XCaller'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    post:
+      tags: [chargers]
+      operationId: rotateAuthKey
+      summary: Give the connected box a new key over OCPP
+      description: |
+        Generates a key (20 ASCII letters and digits), stores its hash as
+        pending and sends `ChangeConfiguration(AuthorizationKey, hex(key))`.
+        The key is never returned. See README, "Keys over OCPP", and the
+        `auth_key` event. If the call to the box fails (CALLERROR or timeout)
+        the response is that `502`/`504` error; the key then stays pending and
+        the `auth_key {change: "pending"}` event carries
+        `box_status: "error: ..."`.
+      responses:
+        '200':
+          description: The box answered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RotateResult'
+              example:
+                box_status: Accepted
+                has_auth_key: false
+                auth_key_status: pending
+                auth_key_pending_since: '2026-10-21T18:01:36.844994+00:00'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/UnknownChargePoint'
+        '409':
+          description: Not connected, or a key is already pending.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          $ref: '#/components/responses/BoxError'
+        '504':
+          $ref: '#/components/responses/BoxTimeout'
+
+  /chargers/{id}/connectors/{n}/start:
+    parameters:
+      - $ref: '#/components/parameters/ChargerId'
+      - $ref: '#/components/parameters/Connector'
+      - $ref: '#/components/parameters/XCaller'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    post:
+      tags: [connectors]
+      operationId: startCharging
+      summary: RemoteStartTransaction
+      description: |
+        `amps` (with `phases`, `ttl_s`) is stored as the connector's desired
+        limit first. `id_tag` defaults to `OCPP-REST` and is auto-accepted for
+        `REMOTE_START_GRACE_S`. The transaction begins when the box sends
+        `StartTransaction` (`session_start` event); a TxProfile follows
+        automatically (`limit_sent`).
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartRequest'
+            example: {id_tag: LABB, amps: 16, phases: 3, ttl_s: 0}
+      responses:
+        '200':
+          description: The box's answer to RemoteStartTransaction.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, note]
+                properties:
+                  status:
+                    type: [string, 'null']
+                    description: The box's status, `Accepted` or `Rejected`.
+                  note:
+                    type: string
+              example:
+                status: Accepted
+                note: the transaction starts when the box sends StartTransaction; a TxProfile is issued automatically
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/UnknownChargePoint'
+        '409':
+          $ref: '#/components/responses/NotConnected'
+        '502':
+          $ref: '#/components/responses/BoxError'
+        '504':
+          $ref: '#/components/responses/BoxTimeout'
+
+  /chargers/{id}/connectors/{n}/stop:
+    parameters:
+      - $ref: '#/components/parameters/ChargerId'
+      - $ref: '#/components/parameters/Connector'
+      - $ref: '#/components/parameters/XCaller'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    post:
+      tags: [connectors]
+      operationId: stopCharging
+      summary: RemoteStopTransaction on the active transaction
+      responses:
+        '200':
+          description: The box's answer.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, transaction_id]
+                properties:
+                  status:
+                    type: [string, 'null']
+                  transaction_id:
+                    type: integer
+              example: {status: Accepted, transaction_id: 1}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/UnknownChargePoint'
+        '409':
+          description: Not connected, or no running transaction on the connector.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {error: no running transaction on connector 1}
+        '502':
+          $ref: '#/components/responses/BoxError'
+        '504':
+          $ref: '#/components/responses/BoxTimeout'
+
+  /chargers/{id}/connectors/{n}/limit:
+    parameters:
+      - $ref: '#/components/parameters/ChargerId'
+      - $ref: '#/components/parameters/Connector'
+      - $ref: '#/components/parameters/XCaller'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    put:
+      tags: [connectors]
+      operationId: setLimit
+      summary: Set the desired limit
+      description: |
+        Stored as the connector's desired limit with a TTL, and applied now
+        if a transaction runs (else at the next start). Idempotent: the same
+        amps/phases as already issued (and `Accepted`) renews the TTL without
+        re-sending the profile, and `note` says so. The box need not be
+        connected: the limit applies when it is.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LimitRequest'
+            example: {amps: 16, phases: 1, ttl_s: 300, reason: demo}
+      responses:
+        '200':
+          description: Stored (and possibly applied).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LimitResult'
+              examples:
+                applied:
+                  value:
+                    desired: {amps: 10.0, phases: 1, ttl_s: 300, expires_at: '2026-10-21T18:06:34.024393+00:00', set_by: rest, reason: demo, set_at: '2026-10-21T18:01:34.024400+00:00'}
+                    applied: true
+                    transaction_id: 1
+                    box_status: Accepted
+                unchanged:
+                  value:
+                    desired: {amps: 10.0, phases: 1, ttl_s: 300, expires_at: '2026-10-21T18:06:34.077597+00:00', set_by: rest, reason: demo, set_at: '2026-10-21T18:01:34.077601+00:00'}
+                    applied: true
+                    transaction_id: 1
+                    box_status: Accepted
+                    note: the box already runs this limit -- not re-sent; the TTL is renewed
+                noTransaction:
+                  value:
+                    desired: {amps: 16.0, phases: 3, ttl_s: 300, expires_at: '2026-10-21T18:06:34.024393+00:00', set_by: rest, reason: null, set_at: '2026-10-21T18:01:34.024400+00:00'}
+                    applied: false
+                    transaction_id: null
+                    box_status: null
+                    note: no running transaction -- the limit applies at the next start
+        '400':
+          description: '`amps` missing or not 0 / 6-32, `phases` not 1 or 3, `ttl_s` not an integer >= 0, a bad connector, or the body is not a JSON object.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {error: amps must be 0 (pause) or 6-32}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/UnknownChargePoint'
+    delete:
+      tags: [connectors]
+      operationId: clearLimit
+      summary: Drop the desired limit
+      description: The default (`DEFAULT_AMPS`/`DEFAULT_PHASES`) applies, issued immediately if a transaction runs and the box is connected.
+      responses:
+        '200':
+          description: Dropped.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClearLimitResult'
+              example: {removed: true, applied: true, default: {amps: 6.0, phases: 3}, box_status: Accepted}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/UnknownChargePoint'
+
+  /chargers/{id}/connectors/{n}/unlock:
+    parameters:
+      - $ref: '#/components/parameters/ChargerId'
+      - $ref: '#/components/parameters/Connector'
+      - $ref: '#/components/parameters/XCaller'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    post:
+      tags: [connectors]
+      operationId: unlockConnector
+      summary: UnlockConnector
+      description: Untested on hardware.
+      responses:
+        '200':
+          description: The box's answer.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: [string, 'null']
+                    description: '`Unlocked`, `UnlockFailed` or `NotSupported`.'
+              example: {status: Unlocked}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/UnknownChargePoint'
+        '409':
+          $ref: '#/components/responses/NotConnected'
+        '502':
+          $ref: '#/components/responses/BoxError'
+        '504':
+          $ref: '#/components/responses/BoxTimeout'
+
+  /chargers/{id}/ocpp/{action}:
+    parameters:
+      - $ref: '#/components/parameters/ChargerId'
+      - name: action
+        in: path
+        required: true
+        description: The name of an `ocpp.v16.call` class, e.g. `GetConfiguration`, `ClearChargingProfile`, `Reset`.
+        schema:
+          type: string
+        example: GetConfiguration
+      - $ref: '#/components/parameters/XCaller'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    post:
+      tags: [ocpp]
+      operationId: rawOcppCall
+      summary: Raw OCPP call
+      description: |
+        The debugging tool from the lab. The body is the kwargs of
+        `ocpp.v16.call.{action}` in snake_case. `ChangeConfiguration` of
+        `AuthorizationKey` is refused (`400`): it goes through `auth/rotate`.
+        Recorded as a `command` event.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+            example: {key: [ChargeProfileMaxStackLevel]}
+      responses:
+        '200':
+          description: The box's response payload, snake_case as decoded by the `ocpp` library.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [result]
+                properties:
+                  result:
+                    type: object
+                    additionalProperties: true
+              example:
+                result:
+                  configuration_key: [{key: ChargeProfileMaxStackLevel, readonly: false, value: '7'}]
+                  unknown_key: null
+        '400':
+          description: Unknown action, bad arguments for it, an `AuthorizationKey` change, or the body is not a JSON object.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {error: 'AuthorizationKey goes through POST /chargers/{id}/auth/rotate'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/UnknownChargePoint'
+        '409':
+          $ref: '#/components/responses/NotConnected'
+        '502':
+          $ref: '#/components/responses/BoxError'
+        '504':
+          $ref: '#/components/responses/BoxTimeout'
+
+  /transactions:
+    get:
+      tags: [transactions]
+      operationId: listTransactions
+      summary: Active or recent transactions
+      parameters:
+        - name: active
+          in: query
+          description: '`1`, `true` or `yes`: the active transactions (ordered by charge point, id; `limit` is ignored). Otherwise the most recent by creation.'
+          schema:
+            type: string
+          example: 'true'
+        - name: chargepoint_id
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          description: Without `active`. Default 200; values outside 1..5000 are clamped.
+          schema:
+            type: integer
+            default: 200
+        - $ref: '#/components/parameters/XCaller'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: The transactions.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [transactions]
+                properties:
+                  transactions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Transaction'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /transactions/{tx_id}:
+    get:
+      tags: [transactions]
+      operationId: getTransaction
+      summary: One transaction
+      parameters:
+        - name: tx_id
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: chargepoint_id
+          in: query
+          description: Disambiguates ids learned from different boxes.
+          schema:
+            type: string
+        - $ref: '#/components/parameters/XCaller'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: The transaction (the most recently created one when the id is ambiguous, with `also_on`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transaction'
+              example:
+                chargepoint_id: SIM-AURA-1
+                id: 1
+                connector_id: 1
+                id_tag: LABB
+                meter_start_wh: 24476000
+                started_at: '2026-10-21T18:01:32+00:00'
+                meter_stop_wh: null
+                stopped_at: null
+                stop_reason: null
+                learned: false
+                authorized: true
+                last_meter_wh: 24476003
+                last_meter_ts: '2026-10-21T18:01:35+00:00'
+                created_at: '2026-10-21T18:01:32.023460+00:00'
+        '400':
+          description: The id is not an integer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown transaction.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {error: unknown transaction 42}
+
+  /authorizations:
+    get:
+      tags: [authorizations]
+      operationId: listAuthorizations
+      summary: The tag list
+      parameters:
+        - $ref: '#/components/parameters/XCaller'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Every tag, ordered by `id_tag`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [authorizations]
+                properties:
+                  authorizations:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Authorization'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /authorizations/{id_tag}:
+    parameters:
+      - name: id_tag
+        in: path
+        required: true
+        schema:
+          type: string
+        example: LABB
+      - $ref: '#/components/parameters/XCaller'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    put:
+      tags: [authorizations]
+      operationId: putAuthorization
+      summary: Upsert a tag
+      description: The body replaces the whole record; a field left out is stored as null.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthorizationRequest'
+            example: {expires_at: '2026-09-01T12:10:00Z', chargepoint_ids: [SIM-AURA-6]}
+      responses:
+        '200':
+          description: The stored record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Authorization'
+              example:
+                id_tag: LABB
+                expires_at: null
+                chargepoint_ids: [SIM-AURA-1]
+                parent_id_tag: null
+                note: null
+                created_at: '2026-10-21T18:01:31.965719+00:00'
+                updated_at: '2026-10-21T18:01:31.965719+00:00'
+        '400':
+          description: '`expires_at` is not ISO 8601, `chargepoint_ids` is not a list of strings or null, or the body is not a JSON object.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [authorizations]
+      operationId: deleteAuthorization
+      summary: Revoke a tag
+      responses:
+        '200':
+          description: Revoked.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted]
+                properties:
+                  deleted:
+                    type: string
+                    description: The id_tag.
+              example: {deleted: LABB}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown tag.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {error: unknown id_tag}
+
+  /events:
+    get:
+      tags: [events]
+      operationId: listEvents
+      summary: Read the event log
+      description: |
+        Events with `seq > since`, ascending by `seq`. Consumers poll
+        `GET /events?since=<cursor>` and are idempotent on `seq`. Advance the
+        cursor to the `seq` of the last event returned: `latest_seq` is the
+        highest `seq` in the whole log, ignores the `chargepoint_id` and
+        `event` filters, and is read after the page.
+      parameters:
+        - name: since
+          in: query
+          description: Cursor. Default 0; negative values are treated as 0.
+          schema:
+            type: integer
+            default: 0
+            minimum: 0
+          example: 0
+        - name: limit
+          in: query
+          description: Default 500; values outside 1..5000 are clamped.
+          schema:
+            type: integer
+            default: 500
+          example: 500
+        - name: chargepoint_id
+          in: query
+          schema:
+            type: string
+          example: SIM-AURA-1
+        - name: event
+          in: query
+          description: Only this event type.
+          schema:
+            $ref: '#/components/schemas/EventType'
+        - $ref: '#/components/parameters/XCaller'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: A page of events.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventPage'
+              example:
+                events:
+                  - seq: 1
+                    ts: '2026-10-21T18:01:30.464502+00:00'
+                    chargepoint_id: SIM-AURA-1
+                    connector_id: null
+                    transaction_id: null
+                    event: unknown_chargepoint
+                    data: {remote_address: 127.0.0.1, path: /OCPP16/SIM-AURA-1, admitted: true, reason: null}
+                  - seq: 2
+                    ts: '2026-10-21T18:01:30.466342+00:00'
+                    chargepoint_id: SIM-AURA-1
+                    connector_id: null
+                    transaction_id: null
+                    event: connected
+                    data: {remote_address: 127.0.0.1}
+                latest_seq: 57
+        '400':
+          description: '`since` or `limit` is not an integer.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {error: since must be an integer}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /events/{seq}:
+    get:
+      tags: [events]
+      operationId: getEvent
+      summary: One event
+      parameters:
+        - name: seq
+          in: path
+          required: true
+          schema:
+            type: integer
+        - $ref: '#/components/parameters/XCaller'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: The event.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Event'
+        '400':
+          description: '`seq` is not an integer.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No such event.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {error: no event 99999}
+
+  /wire:
+    get:
+      tags: [wire]
+      operationId: readWireLog
+      summary: Raw wire log
+      description: Every OCPP message, both directions, oldest first, read from `WIRE_LOG_DIR`. For support and debugging; an `AuthorizationKey` value is `<redacted>`.
+      parameters:
+        - name: chargepoint_id
+          in: query
+          schema:
+            type: string
+        - name: since_ts
+          in: query
+          description: Only messages after this ISO 8601 time. An unencoded `+` (read as a space) is accepted.
+          schema:
+            type: string
+          example: '2026-10-21T18:00:00Z'
+        - name: limit
+          in: query
+          description: Default 500; values outside 1..5000 are clamped.
+          schema:
+            type: integer
+            default: 500
+        - $ref: '#/components/parameters/XCaller'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: The messages.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [wire]
+                properties:
+                  wire:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/WireMessage'
+              example:
+                wire:
+                  - ts: '2026-10-21T18:01:30.466560+00:00'
+                    chargepoint_id: SIM-AURA-1
+                    direction: in
+                    message: '[2,"9097f9dc-da8b-439d-971a-c1783611b2a7","BootNotification",{"chargePointModel":"AURA","chargePointVendor":"Charge Amps"}]'
+        '400':
+          description: '`since_ts` is not ISO 8601, or `limit` is not an integer.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /sim:
+    get:
+      tags: [sim]
+      operationId: simListBoxes
+      summary: Every simulated box's state (sim mode only)
+      x-sim-only: true
+      parameters:
+        - $ref: '#/components/parameters/XCaller'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: The simulator state of each box in the scenario.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [boxes]
+                properties:
+                  boxes:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SimBoxState'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/RouteNotFound'
+
+  /sim/{id}:
+    parameters:
+      - $ref: '#/components/parameters/SimBoxId'
+      - $ref: '#/components/parameters/XCaller'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    get:
+      tags: [sim]
+      operationId: simGetBox
+      summary: One simulated box's state (sim mode only)
+      x-sim-only: true
+      responses:
+        '200':
+          description: The box's simulator state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimBoxState'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/SimNotFound'
+
+  /sim/{id}/connectors/{n}/plug:
+    parameters:
+      - $ref: '#/components/parameters/SimBoxId'
+      - $ref: '#/components/parameters/Connector'
+      - $ref: '#/components/parameters/XCaller'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    post:
+      tags: [sim]
+      operationId: simPlug
+      summary: Plug a car in (sim mode only)
+      x-sim-only: true
+      description: |
+        Status `Preparing`. With `id_tag` it is an RFID swipe (`Authorize` +
+        `StartTransaction`); without, start it with
+        `POST /chargers/{id}/connectors/{n}/start`. The car fields set what
+        the car takes (default 32 A, 3 phases); `full_after_wh` ramps the
+        current down after that many Wh.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SimPlugRequest'
+            example: {max_amps: 16, phases: 3}
+      responses:
+        '200':
+          description: The connector state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimConnectorState'
+              example:
+                connector: 1
+                status: Preparing
+                tx_id: null
+                id_tag: null
+                plugged: true
+                car: {max_amps: 16.0, phases: 3, full_after_wh: null}
+                energy_wh: 24476000
+                session_wh: null
+                effective: null
+                currents: [0.0, 0.0, 0.0]
+        '400':
+          $ref: '#/components/responses/SimBadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/SimNotFound'
+
+  /sim/{id}/connectors/{n}/unplug:
+    parameters:
+      - $ref: '#/components/parameters/SimBoxId'
+      - $ref: '#/components/parameters/Connector'
+      - $ref: '#/components/parameters/XCaller'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    post:
+      tags: [sim]
+      operationId: simUnplug
+      summary: The driver leaves (sim mode only)
+      x-sim-only: true
+      description: '`StopTransaction(EVDisconnected)` if a session runs, then `Available`.'
+      responses:
+        '200':
+          description: The connector state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimConnectorState'
+        '400':
+          $ref: '#/components/responses/SimBadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/SimNotFound'
+
+  /sim/{id}/connectors/{n}/car:
+    parameters:
+      - $ref: '#/components/parameters/SimBoxId'
+      - $ref: '#/components/parameters/Connector'
+      - $ref: '#/components/parameters/XCaller'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    post:
+      tags: [sim]
+      operationId: simCar
+      summary: Change the car mid-session (sim mode only)
+      x-sim-only: true
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SimCarRequest'
+            example: {max_amps: 10, full_after_wh: 0}
+      responses:
+        '200':
+          description: The connector state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimConnectorState'
+        '400':
+          $ref: '#/components/responses/SimBadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/SimNotFound'
+
+  /sim/{id}/drop-link:
+    parameters:
+      - $ref: '#/components/parameters/SimBoxId'
+      - $ref: '#/components/parameters/XCaller'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    post:
+      tags: [sim]
+      operationId: simDropLink
+      summary: Lose the link (sim mode only)
+      x-sim-only: true
+      description: '`silent` (default): TCP stays open and the box goes mute, as real 4G loss looks; `close`: the socket closes and the box stays away.'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode:
+                  type: string
+                  enum: [silent, close]
+                  default: silent
+            example: {mode: silent}
+      responses:
+        '200':
+          description: The link state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimLink'
+              example: {id: SIM-AURA-1, link: silent}
+        '400':
+          $ref: '#/components/responses/SimBadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/SimNotFound'
+
+  /sim/{id}/restore-link:
+    parameters:
+      - $ref: '#/components/parameters/SimBoxId'
+      - $ref: '#/components/parameters/XCaller'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    post:
+      tags: [sim]
+      operationId: simRestoreLink
+      summary: The box talks again (sim mode only)
+      x-sim-only: true
+      description: Reconnects after `close`.
+      responses:
+        '200':
+          description: The link state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimLink'
+              example: {id: SIM-AURA-1, link: up}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/SimNotFound'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: The value of `OCPP_REST_API_KEY`. Required on every path except `/health` and `/` when that variable is set; with it unset there is no authentication.
+
+  parameters:
+    ChargerId:
+      name: id
+      in: path
+      required: true
+      description: The OCPP charge point id (the last path segment the box connects with).
+      schema:
+        type: string
+      example: SIM-AURA-1
+    SimBoxId:
+      name: id
+      in: path
+      required: true
+      description: A box id from the scenario file (always `SIM-*`).
+      schema:
+        type: string
+        pattern: '^SIM-'
+      example: SIM-AURA-1
+    Connector:
+      name: n
+      in: path
+      required: true
+      description: Connector number, `1..N`. 0 (the box itself) and non-integers are `400`. The gateway does not check `n` against the box's connectors; the `/sim` routes do.
+      schema:
+        type: integer
+        minimum: 1
+      example: 1
+    XCaller:
+      name: X-Caller
+      in: header
+      required: false
+      description: Who is calling. Recorded as `caller` in `command` and `admission` events and as the default `set_by` of a limit. Default `rest`.
+      schema:
+        type: string
+      example: balancer
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Accepted and logged, not yet enforced.
+      schema:
+        type: string
+
+  responses:
+    Unauthorized:
+      description: '`OCPP_REST_API_KEY` is set and the request has no or a wrong `Authorization: Bearer` header.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example: {error: unauthorized}
+    BadRequest:
+      description: A bad connector, a bad field, or a body that is not a JSON object.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example: {error: connector 0 is the box itself -- use 1..N}
+    UnknownChargePoint:
+      description: Unknown charge point id.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example: {error: unknown charge point SIM-NONE}
+    NotConnected:
+      description: The charge point is known but not connected (or its connection went away during the call).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example: {error: SIM-AURA-1 is not connected}
+    BoxError:
+      description: The box answered with a CALLERROR (or the call failed otherwise); `error` carries the box's error text.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example: {error: 'NotImplementedError: Requested Action is not known by receiver'}
+    BoxTimeout:
+      description: The box did not answer within `CALL_TIMEOUT`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example: {error: SIM-AURA-1 did not answer within 60 s}
+    RouteNotFound:
+      description: aiohttp's own plain-text 404 (e.g. every `/sim` path when the gateway is not in sim mode).
+      content:
+        text/plain:
+          schema:
+            type: string
+          example: '404: Not Found'
+    SimNotFound:
+      description: 'In sim mode: no simulated box with this id (JSON). Outside sim mode: aiohttp''s plain-text `404: Not Found`.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example: {error: no simulated box SIM-NONE}
+        text/plain:
+          schema:
+            type: string
+          example: '404: Not Found'
+    SimBadRequest:
+      description: A bad connector (including one the box does not have) or car field, or a body that is not a JSON object.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example: {error: SIM-AURA-1 has no connector 3}
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+      description: 'Every error from a handler. An unexpected exception is `500` with `"<ExceptionType>: <message>"`.'
+
+    Timestamp:
+      type: string
+      format: date-time
+      description: ISO 8601 in UTC with offset, e.g. `2026-10-21T18:01:30.464502+00:00`.
+    NullableTimestamp:
+      type: [string, 'null']
+      format: date-time
+    BoxTimestamp:
+      type: [string, 'null']
+      description: A timestamp exactly as the box sent it (OCPP-J, usually `YYYY-MM-DDTHH:MM:SSZ`), not normalised.
+    Phases:
+      type: integer
+      enum: [1, 3]
+    PhaseValues:
+      type: object
+      description: One value per phase in the box's own labels (the box's L1 is not the station's L1). `null` when not measured.
+      required: [L1, L2, L3]
+      properties:
+        L1: {type: [number, 'null']}
+        L2: {type: [number, 'null']}
+        L3: {type: [number, 'null']}
+    Measured:
+      type: object
+      description: Phase currents of the sample the verdict was made from; only the phases present in it.
+      additionalProperties:
+        type: [number, 'null']
+    AuthKeyStatus:
+      type: string
+      enum: [none, pending, active]
+      description: '`none`: admitted on its id alone; `pending`: given a key by `auth/rotate` that it has not connected with yet (the old requirement, if any, still holds); `active`: the key is required.'
+    Verdict:
+      type: string
+      enum: [ok, over, under, phase_mismatch, pending, no_limit]
+    Capabilities:
+      type: object
+      description: The capability keys read with `GetConfiguration` (values as the box reports them, strings), plus `_total_keys`, the number of keys the box reported.
+      properties:
+        _total_keys:
+          type: integer
+      additionalProperties:
+        type: [string, integer, 'null']
+
+    Health:
+      type: object
+      required: [ok, version, chargers_connected, db_ok, started_at]
+      properties:
+        ok: {type: boolean}
+        version: {type: string}
+        chargers_connected: {type: integer}
+        db_ok: {type: boolean}
+        started_at: {$ref: '#/components/schemas/Timestamp'}
+
+    Admission:
+      type: object
+      required: [default, effective, window, window_max_s]
+      properties:
+        default:
+          type: string
+          enum: [open, closed]
+          description: '`OCPP_ADMISSION`.'
+        effective:
+          type: string
+          enum: [open, closed]
+          description: '`open` in open mode or while a window is open, else `closed`.'
+        window:
+          description: '`null` when no window is open.'
+          anyOf:
+            - type: 'null'
+            - type: object
+              required: [until, remaining_s]
+              properties:
+                until: {$ref: '#/components/schemas/Timestamp'}
+                remaining_s: {type: number}
+        window_max_s:
+          type: number
+          description: '`OCPP_ADMISSION_WINDOW_MAX_S`.'
+    AdmissionClosed:
+      allOf:
+        - $ref: '#/components/schemas/Admission'
+        - type: object
+          required: [closed]
+          properties:
+            closed:
+              type: boolean
+              description: '`true` if a window was open.'
+    AdmissionOpenRequest:
+      type: object
+      required: [for_s]
+      properties:
+        for_s:
+          type: number
+          exclusiveMinimum: 0
+          description: Seconds, at most `OCPP_ADMISSION_WINDOW_MAX_S` (3600 by default).
+
+    ChargePointRow:
+      type: object
+      description: A charge point's admission record (the response of `PUT /chargers/{id}`).
+      required: [id, name, allowed, claimed, has_auth_key, auth_key_status, auth_key_pending_since,
+                 remote_address, first_seen_at, last_seen_at, created_at, updated_at]
+      properties:
+        id: {type: string}
+        name: {type: [string, 'null']}
+        allowed: {type: boolean}
+        claimed: {type: boolean}
+        has_auth_key:
+          type: boolean
+          description: A key is in force (a pending key does not count).
+        auth_key_status: {$ref: '#/components/schemas/AuthKeyStatus'}
+        auth_key_pending_since: {$ref: '#/components/schemas/NullableTimestamp'}
+        remote_address: {type: [string, 'null']}
+        first_seen_at: {$ref: '#/components/schemas/NullableTimestamp'}
+        last_seen_at: {$ref: '#/components/schemas/NullableTimestamp'}
+        created_at: {$ref: '#/components/schemas/NullableTimestamp'}
+        updated_at: {$ref: '#/components/schemas/NullableTimestamp'}
+
+    Charger:
+      type: object
+      description: A charge point merged with live state (`GET /chargers`, `GET /chargers/{id}`).
+      required: [id, name, allowed, claimed, has_auth_key, auth_key_status, auth_key_pending_since,
+                 connected, responsive, silence_s, connected_at, remote_address, first_seen_at,
+                 last_seen_at, boot, capabilities, box_status, connectors]
+      properties:
+        id: {type: string}
+        name: {type: [string, 'null']}
+        allowed: {type: boolean}
+        claimed: {type: boolean}
+        has_auth_key: {type: boolean}
+        auth_key_status: {$ref: '#/components/schemas/AuthKeyStatus'}
+        auth_key_pending_since: {$ref: '#/components/schemas/NullableTimestamp'}
+        connected:
+          type: boolean
+          description: A websocket is open.
+        responsive:
+          type: boolean
+          description: The last message is younger than 2 x `HEARTBEAT_INTERVAL_S`, regardless of TCP.
+        silence_s:
+          type: [number, 'null']
+          description: Seconds since the last message; `null` when not connected.
+        connected_at: {$ref: '#/components/schemas/NullableTimestamp'}
+        remote_address:
+          type: [string, 'null']
+          description: The live connection's address, else the last stored one.
+        first_seen_at: {$ref: '#/components/schemas/NullableTimestamp'}
+        last_seen_at: {$ref: '#/components/schemas/NullableTimestamp'}
+        boot:
+          description: The last `BootNotification` payload, snake_case (`charge_point_vendor`, `charge_point_model`, `firmware_version`, `charge_point_serial_number`, `meter_type`, ...).
+          type: [object, 'null']
+          additionalProperties: true
+        capabilities: {$ref: '#/components/schemas/Capabilities'}
+        box_status:
+          type: [string, 'null']
+          description: The last status of connector 0 (the box itself).
+        connectors:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConnectorState'
+
+    ConnectorState:
+      type: object
+      required: [connector, status, error_code, status_ts, transaction, amps, voltage, power_w,
+                 energy_wh, energy_session_wh, meter_ts, desired_limit, issued_limit, verification]
+      properties:
+        connector: {type: integer, minimum: 1}
+        status:
+          type: [string, 'null']
+          description: The last `StatusNotification` status (`Available`, `Preparing`, `Charging`, `SuspendedEV`, `SuspendedEVSE`, `Finishing`, ...).
+        error_code: {type: [string, 'null']}
+        status_ts: {$ref: '#/components/schemas/NullableTimestamp'}
+        transaction:
+          description: The active transaction, or `null`.
+          anyOf:
+            - type: 'null'
+            - type: object
+              required: [id, id_tag, started_at, learned, meter_start_wh, authorized]
+              properties:
+                id: {type: integer}
+                id_tag: {type: [string, 'null']}
+                started_at: {$ref: '#/components/schemas/NullableTimestamp'}
+                learned:
+                  type: boolean
+                  description: Learned from `MeterValues` rather than seen starting.
+                meter_start_wh: {type: [integer, 'null']}
+                authorized: {type: [boolean, 'null']}
+        amps:
+          $ref: '#/components/schemas/PhaseValues'
+        voltage:
+          $ref: '#/components/schemas/PhaseValues'
+        power_w: {type: [number, 'null']}
+        energy_wh:
+          type: [integer, 'null']
+          description: The box's energy register.
+        energy_session_wh: {type: [integer, 'null']}
+        meter_ts: {$ref: '#/components/schemas/BoxTimestamp'}
+        desired_limit:
+          anyOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/DesiredLimit'
+        issued_limit:
+          anyOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/IssuedLimit'
+        verification:
+          type: object
+          required: [verdict, detail]
+          properties:
+            verdict: {$ref: '#/components/schemas/Verdict'}
+            detail: {type: string}
+
+    DesiredLimit:
+      type: object
+      description: What the connector should run at.
+      required: [amps, phases, ttl_s, expires_at, set_by, reason, set_at]
+      properties:
+        amps: {type: number}
+        phases: {$ref: '#/components/schemas/Phases'}
+        ttl_s:
+          type: [integer, 'null']
+          description: '`null`: never expires.'
+        expires_at: {$ref: '#/components/schemas/NullableTimestamp'}
+        set_by: {type: [string, 'null']}
+        reason: {type: [string, 'null']}
+        set_at: {$ref: '#/components/schemas/Timestamp'}
+    IssuedLimit:
+      type: object
+      description: What was last sent to the box for the running transaction.
+      required: [amps, phases, transaction_id, profile_id, stack_level, sent_at, changed_at, box_status,
+                 safety_window_s, reason]
+      properties:
+        amps: {type: number}
+        phases: {$ref: '#/components/schemas/Phases'}
+        transaction_id: {type: [integer, 'null']}
+        profile_id: {type: [integer, 'null']}
+        stack_level: {type: [integer, 'null']}
+        sent_at: {$ref: '#/components/schemas/Timestamp'}
+        changed_at: {$ref: '#/components/schemas/Timestamp'}
+        box_status:
+          type: [string, 'null']
+          description: 'The box''s answer to `SetChargingProfile`, or `error: ...`.'
+        safety_window_s:
+          type: [integer, 'null']
+          description: The first period of the dead-man schedule; `null` without the safety net.
+        reason: {type: [string, 'null']}
+
+    ChargerPutRequest:
+      type: object
+      properties:
+        name: {type: [string, 'null']}
+        allowed:
+          type: boolean
+          description: Default `true` for a new row; left unchanged when absent. `false` closes a live connection and refuses the box (404, `not_allowed`).
+        auth_key:
+          type: [string, 'null']
+          description: A Basic Auth key the box already has (stored scrypt-hashed). `null` or `""` drops every key, pending or not.
+    RotateResult:
+      type: object
+      required: [box_status, has_auth_key, auth_key_status, auth_key_pending_since]
+      properties:
+        box_status:
+          type: string
+          description: The box's answer to `ChangeConfiguration` (`Accepted`, `RebootRequired`, `Rejected`, `NotSupported`, ...).
+        has_auth_key: {type: boolean}
+        auth_key_status: {$ref: '#/components/schemas/AuthKeyStatus'}
+        auth_key_pending_since: {$ref: '#/components/schemas/NullableTimestamp'}
+
+    LimitAmps:
+      type: number
+      description: 0 (pause) or 6-32; a float is fine.
+      anyOf:
+        - const: 0
+        - minimum: 6
+          maximum: 32
+    StartRequest:
+      type: object
+      properties:
+        id_tag:
+          type: string
+          default: OCPP-REST
+          description: Auto-accepted for `REMOTE_START_GRACE_S`. Empty means the default.
+        amps:
+          $ref: '#/components/schemas/LimitAmps'
+        phases:
+          $ref: '#/components/schemas/Phases'
+          description: With `amps`; default `DEFAULT_PHASES`.
+        ttl_s:
+          type: integer
+          minimum: 0
+          description: With `amps`; default `DEFAULT_LIMIT_TTL_S`, 0 = never expires.
+    LimitRequest:
+      type: object
+      required: [amps]
+      properties:
+        amps:
+          $ref: '#/components/schemas/LimitAmps'
+        phases:
+          $ref: '#/components/schemas/Phases'
+          description: Default `DEFAULT_PHASES` (3).
+        ttl_s:
+          type: integer
+          minimum: 0
+          description: Default `DEFAULT_LIMIT_TTL_S` (300); 0 = never expires.
+        reason:
+          type: [string, 'null']
+          description: Stored with the limit and used as the `limit_sent` reason (default `rest`).
+        set_by:
+          type: [string, 'null']
+          description: Default the `X-Caller` header, else `rest`.
+    LimitResult:
+      type: object
+      required: [desired, applied, transaction_id, box_status]
+      properties:
+        desired: {$ref: '#/components/schemas/DesiredLimit'}
+        applied:
+          type: boolean
+          description: A profile is in force for the running transaction (sent now, or already running unchanged).
+        transaction_id: {type: [integer, 'null']}
+        box_status: {type: [string, 'null']}
+        note:
+          type: string
+          description: Present when nothing was sent (no transaction, not connected, or unchanged).
+    ClearLimitResult:
+      type: object
+      required: [removed, applied, default]
+      properties:
+        removed:
+          type: boolean
+          description: A desired limit existed.
+        applied: {type: boolean}
+        default:
+          type: object
+          required: [amps, phases]
+          properties:
+            amps: {type: number}
+            phases: {$ref: '#/components/schemas/Phases'}
+        box_status:
+          type: [string, 'null']
+          description: Present only when a transaction runs on a connected box.
+
+    Transaction:
+      type: object
+      required: [chargepoint_id, id, connector_id, id_tag, meter_start_wh, started_at, meter_stop_wh,
+                 stopped_at, stop_reason, learned, authorized, last_meter_wh, last_meter_ts, created_at]
+      properties:
+        chargepoint_id: {type: string}
+        id:
+          type: integer
+          description: Transaction id; ours are never reused, but ids learned from boxes may repeat across boxes.
+        connector_id:
+          type: [integer, 'null']
+          description: '`null` for a `StopTransaction` of a transaction never seen starting or metering.'
+        id_tag: {type: [string, 'null']}
+        meter_start_wh: {type: [integer, 'null']}
+        started_at: {$ref: '#/components/schemas/NullableTimestamp'}
+        meter_stop_wh: {type: [integer, 'null']}
+        stopped_at: {$ref: '#/components/schemas/NullableTimestamp'}
+        stop_reason:
+          type: [string, 'null']
+          description: 'The box''s `StopTransaction` reason, or `inferred: ...`.'
+        learned: {type: boolean}
+        authorized: {type: [boolean, 'null']}
+        last_meter_wh: {type: [integer, 'null']}
+        last_meter_ts: {$ref: '#/components/schemas/NullableTimestamp'}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        also_on:
+          type: array
+          items: {type: string}
+          description: '`GET /transactions/{tx_id}` only, when other boxes have a transaction with this id.'
+
+    AuthorizationRequest:
+      type: object
+      properties:
+        expires_at:
+          type: [string, 'null']
+          description: ISO 8601. `null` or absent = never expires.
+        chargepoint_ids:
+          type: [array, 'null']
+          items: {type: string}
+          description: '`null` or absent = valid everywhere.'
+        parent_id_tag: {type: [string, 'null']}
+        note: {type: [string, 'null']}
+    Authorization:
+      type: object
+      required: [id_tag, expires_at, chargepoint_ids, parent_id_tag, note, created_at, updated_at]
+      properties:
+        id_tag: {type: string}
+        expires_at: {$ref: '#/components/schemas/NullableTimestamp'}
+        chargepoint_ids:
+          type: [array, 'null']
+          items: {type: string}
+        parent_id_tag: {type: [string, 'null']}
+        note: {type: [string, 'null']}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        updated_at: {$ref: '#/components/schemas/Timestamp'}
+
+    WireMessage:
+      type: object
+      required: [ts, chargepoint_id, direction, message]
+      properties:
+        ts: {$ref: '#/components/schemas/Timestamp'}
+        chargepoint_id: {type: string}
+        direction:
+          type: string
+          enum: [in, out]
+          description: '`in`: from the box; `out`: to the box.'
+        message:
+          type: [string, 'null']
+          description: The OCPP-J frame as text, exactly as sent or received (an `AuthorizationKey` value redacted).
+
+    # --- the event log --------------------------------------------------------
+
+    EventPage:
+      type: object
+      required: [events, latest_seq]
+      properties:
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/Event'
+        latest_seq:
+          type: integer
+          description: The highest `seq` in the log (0 when empty), regardless of filters.
+
+    EventType:
+      type: string
+      enum: [connected, boot, disconnected, unknown_chargepoint, superseded, admission, status_change,
+             authorize, session_start, session_learned, session_end, meter_values, limit_sent,
+             limit_verification, limit_expired, limit_divergence, command, auth_key, error]
+
+    EventEnvelope:
+      type: object
+      description: |
+        One row of the append-only event log: `events(seq, ts, chargepoint_id,
+        connector_id, transaction_id, event, data)`. `seq` is strictly
+        increasing and gap-free (one writer, `synchronous=FULL`, never reused).
+        Every `data` field listed for an event type is always present (`null`
+        when unknown); consumers should tolerate fields and event types they
+        do not know.
+      required: [seq, ts, chargepoint_id, connector_id, transaction_id, event, data]
+      properties:
+        seq:
+          type: integer
+          minimum: 1
+        ts:
+          $ref: '#/components/schemas/Timestamp'
+        chargepoint_id:
+          type: [string, 'null']
+          description: '`null` for gateway-wide events (`admission`) and for `unknown_chargepoint` with `missing_id`.'
+        connector_id:
+          type: [integer, 'null']
+          description: 0 is the box itself (`status_change`).
+        transaction_id:
+          type: [integer, 'null']
+        event:
+          $ref: '#/components/schemas/EventType'
+        data:
+          type: object
+
+    Event:
+      description: An event; `data` depends on `event`.
+      oneOf:
+        - $ref: '#/components/schemas/ConnectedEvent'
+        - $ref: '#/components/schemas/BootEvent'
+        - $ref: '#/components/schemas/DisconnectedEvent'
+        - $ref: '#/components/schemas/UnknownChargepointEvent'
+        - $ref: '#/components/schemas/SupersededEvent'
+        - $ref: '#/components/schemas/AdmissionEvent'
+        - $ref: '#/components/schemas/StatusChangeEvent'
+        - $ref: '#/components/schemas/AuthorizeEvent'
+        - $ref: '#/components/schemas/SessionStartEvent'
+        - $ref: '#/components/schemas/SessionLearnedEvent'
+        - $ref: '#/components/schemas/SessionEndEvent'
+        - $ref: '#/components/schemas/MeterValuesEvent'
+        - $ref: '#/components/schemas/LimitSentEvent'
+        - $ref: '#/components/schemas/LimitVerificationEvent'
+        - $ref: '#/components/schemas/LimitExpiredEvent'
+        - $ref: '#/components/schemas/LimitDivergenceEvent'
+        - $ref: '#/components/schemas/CommandEvent'
+        - $ref: '#/components/schemas/AuthKeyEvent'
+        - $ref: '#/components/schemas/ErrorEvent'
+      discriminator:
+        propertyName: event
+        mapping:
+          connected: '#/components/schemas/ConnectedEvent'
+          boot: '#/components/schemas/BootEvent'
+          disconnected: '#/components/schemas/DisconnectedEvent'
+          unknown_chargepoint: '#/components/schemas/UnknownChargepointEvent'
+          superseded: '#/components/schemas/SupersededEvent'
+          admission: '#/components/schemas/AdmissionEvent'
+          status_change: '#/components/schemas/StatusChangeEvent'
+          authorize: '#/components/schemas/AuthorizeEvent'
+          session_start: '#/components/schemas/SessionStartEvent'
+          session_learned: '#/components/schemas/SessionLearnedEvent'
+          session_end: '#/components/schemas/SessionEndEvent'
+          meter_values: '#/components/schemas/MeterValuesEvent'
+          limit_sent: '#/components/schemas/LimitSentEvent'
+          limit_verification: '#/components/schemas/LimitVerificationEvent'
+          limit_expired: '#/components/schemas/LimitExpiredEvent'
+          limit_divergence: '#/components/schemas/LimitDivergenceEvent'
+          command: '#/components/schemas/CommandEvent'
+          auth_key: '#/components/schemas/AuthKeyEvent'
+          error: '#/components/schemas/ErrorEvent'
+
+    ConnectedEvent:
+      description: A connection was accepted.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: connected}
+            data:
+              type: object
+              required: [remote_address]
+              properties:
+                remote_address: {type: [string, 'null']}
+      example:
+        seq: 2
+        ts: '2026-10-21T18:01:30.466342+00:00'
+        chargepoint_id: SIM-AURA-1
+        connector_id: null
+        transaction_id: null
+        event: connected
+        data: {remote_address: 127.0.0.1}
+
+    BootEvent:
+      description: '`BootNotification` and the capability read after it; also after the capability read on a reconnect without `BootNotification`.'
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: boot}
+            data:
+              type: object
+              required: [vendor, model, firmware, serial, meter_type, capabilities]
+              properties:
+                vendor: {type: [string, 'null']}
+                model: {type: [string, 'null']}
+                firmware: {type: [string, 'null']}
+                serial: {type: [string, 'null']}
+                meter_type: {type: [string, 'null']}
+                capabilities:
+                  anyOf:
+                    - type: 'null'
+                    - $ref: '#/components/schemas/Capabilities'
+      example:
+        seq: 6
+        ts: '2026-10-21T18:01:30.521621+00:00'
+        chargepoint_id: SIM-AURA-1
+        connector_id: null
+        transaction_id: null
+        event: boot
+        data:
+          vendor: Charge Amps
+          model: AURA
+          firmware: 155-sim
+          serial: SIM-AURA-1
+          meter_type: ATM90E32AS
+          capabilities: {NumberOfConnectors: '2', ChargeProfileMaxStackLevel: '7', _total_keys: 16}
+
+    DisconnectedEvent:
+      description: The live connection closed. A superseded connection emits `superseded` instead.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: disconnected}
+            data:
+              type: object
+              required: [reason]
+              properties:
+                reason: {type: [string, 'null']}
+
+    UnknownChargepointEvent:
+      description: |
+        A box we had no row for connected, or (closed mode) an unclaimed one.
+        `admitted: true` with `reason` `null` (open mode; the row is created
+        unclaimed) or `"window"` (during an admission window, for a new row or
+        an existing unclaimed one); or `admitted: false` with `reason`
+        `closed` (unknown id, closed mode), `unclaimed` (a row never claimed,
+        closed mode without a window), `max_unclaimed`, `rate_limited`,
+        `not_allowed` or `missing_id`.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: unknown_chargepoint}
+            data:
+              type: object
+              required: [remote_address, path, admitted, reason]
+              properties:
+                remote_address: {type: [string, 'null']}
+                path:
+                  type: [string, 'null']
+                  description: The websocket request path.
+                admitted: {type: boolean}
+                reason:
+                  type: [string, 'null']
+                  enum: [null, window, closed, unclaimed, max_unclaimed, rate_limited, not_allowed, missing_id]
+      example:
+        seq: 1
+        ts: '2026-10-21T18:01:30.464502+00:00'
+        chargepoint_id: SIM-AURA-1
+        connector_id: null
+        transaction_id: null
+        event: unknown_chargepoint
+        data: {remote_address: 127.0.0.1, path: /OCPP16/SIM-AURA-1, admitted: true, reason: null}
+
+    SupersededEvent:
+      description: A new connection for this id replaced a live one, which is closed (no `disconnected` follows for it); `connected` follows. With `auth_key_status` `active` the new connection presented the key.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: superseded}
+            data:
+              type: object
+              required: [old_remote_address, new_remote_address, old_connected_at, old_silence_s, auth_key_status]
+              properties:
+                old_remote_address: {type: [string, 'null']}
+                new_remote_address: {type: [string, 'null']}
+                old_connected_at: {$ref: '#/components/schemas/Timestamp'}
+                old_silence_s:
+                  type: number
+                  description: Seconds since the old connection's last message.
+                auth_key_status: {$ref: '#/components/schemas/AuthKeyStatus'}
+
+    AdmissionEvent:
+      description: The admission window; `chargepoint_id` is null. `opened` (also when an open window is moved) carries `until`, `for_s` and `caller`; `closed` (`POST /admission/close` while one was open) carries `caller`. A window that runs out, or is lost in a restart, emits nothing.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: admission}
+            data:
+              type: object
+              required: [change, until, for_s, caller]
+              properties:
+                change:
+                  type: string
+                  enum: [opened, closed]
+                until: {$ref: '#/components/schemas/NullableTimestamp'}
+                for_s: {type: [number, 'null']}
+                caller:
+                  type: [string, 'null']
+                  description: The `X-Caller` header, default `rest`.
+
+    StatusChangeEvent:
+      description: A connector's `StatusNotification` status changed; connector 0 is the box.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: status_change}
+            data:
+              type: object
+              required: [old_status, new_status, error_code, info, vendor_error_code]
+              properties:
+                old_status:
+                  type: [string, 'null']
+                  description: '`null` for the first status seen since the gateway started.'
+                new_status: {type: [string, 'null']}
+                error_code: {type: [string, 'null']}
+                info: {type: [string, 'null']}
+                vendor_error_code: {type: [string, 'null']}
+
+    AuthorizeEvent:
+      description: Every tag decision.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: authorize}
+            data:
+              type: object
+              required: [id_tag, result, source]
+              properties:
+                id_tag: {type: [string, 'null']}
+                result:
+                  type: string
+                  enum: [Accepted, Invalid, Expired]
+                source:
+                  type: string
+                  enum: [authorize, start_transaction]
+
+    SessionStartEvent:
+      description: '`StartTransaction`. A rejected tag is still recorded (`authorized: false`).'
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: session_start}
+            data:
+              type: object
+              required: [id_tag, meter_start_wh, started_at, authorized]
+              properties:
+                id_tag: {type: [string, 'null']}
+                meter_start_wh: {type: [integer, 'null']}
+                started_at: {$ref: '#/components/schemas/NullableTimestamp'}
+                authorized: {type: boolean}
+
+    SessionLearnedEvent:
+      description: A transaction seen in `MeterValues` without a `StartTransaction`.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: session_learned}
+            data:
+              type: object
+              required: [first_seen_meter_wh, first_seen_ts]
+              properties:
+                first_seen_meter_wh: {type: [integer, 'null']}
+                first_seen_ts: {$ref: '#/components/schemas/NullableTimestamp'}
+
+    SessionEndEvent:
+      description: |
+        A transaction ended. `inferred: true` when closed from a connector
+        going `Available` (or a new transaction on the connector); a
+        definitive `session_end` with `inferred: false` may follow if the
+        box's `StopTransaction` arrives later.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: session_end}
+            data:
+              type: object
+              required: [id_tag, meter_start_wh, meter_stop_wh, wh_delivered, started_at, stopped_at, reason, inferred]
+              properties:
+                id_tag: {type: [string, 'null']}
+                meter_start_wh: {type: [integer, 'null']}
+                meter_stop_wh: {type: [integer, 'null']}
+                wh_delivered: {type: [integer, 'null']}
+                started_at: {$ref: '#/components/schemas/NullableTimestamp'}
+                stopped_at: {$ref: '#/components/schemas/NullableTimestamp'}
+                reason:
+                  type: [string, 'null']
+                  description: 'The box''s `StopTransaction` reason (e.g. `EVDisconnected`, `Remote`), or `inferred: ...`.'
+                inferred: {type: boolean}
+
+    MeterValuesEvent:
+      description: One per `MeterValues` message; the parsed fields are from its latest sample.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: meter_values}
+            data:
+              type: object
+              required: [ts, energy_wh, power_w, current, voltage, temperature_c, raw]
+              properties:
+                ts: {$ref: '#/components/schemas/BoxTimestamp'}
+                energy_wh: {type: [number, 'null']}
+                power_w: {type: [number, 'null']}
+                current: {$ref: '#/components/schemas/PhaseValues'}
+                voltage: {$ref: '#/components/schemas/PhaseValues'}
+                temperature_c: {type: [number, 'null']}
+                raw:
+                  type: array
+                  description: The `sampledValue` entries of every `meterValue` in the message, exactly as received (units, strings and all), with the keys OCPP 1.6 defines (`value`, `context`, `format`, `measurand`, `phase`, `location`, `unit`). Not validated here, since a box may send anything.
+                  items:
+                    type: object
+                    additionalProperties: true
+
+    LimitSentEvent:
+      description: A TxProfile was sent. A limit that did not change is not sent and produces none; `refresh` events arrive about every `REFRESH_INTERVAL_S` per active session.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: limit_sent}
+            data:
+              type: object
+              required: [amps, phases, ttl_s, profile_id, stack_level, box_status, reason, safety_window_s]
+              properties:
+                amps: {type: number}
+                phases: {$ref: '#/components/schemas/Phases'}
+                ttl_s:
+                  type: [integer, 'null']
+                  description: The desired limit's TTL; `null` for the default or a limit that never expires.
+                profile_id: {type: integer}
+                stack_level: {type: integer}
+                box_status:
+                  type: string
+                  description: 'The box''s answer (`Accepted`, `Rejected`, ...) or `error: ...`.'
+                reason:
+                  type: string
+                  description: '`session_start`, `session_learned`, `rest`, the `reason` given to `PUT .../limit`, `limit_cleared`, `limit_expired`, `refresh` or `divergence_resend`.'
+                safety_window_s: {type: [integer, 'null']}
+
+    LimitVerificationEvent:
+      description: On every verdict change (`pending` excluded).
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: limit_verification}
+            data:
+              type: object
+              required: [old_verdict, verdict, detail, issued_amps, issued_phases, measured]
+              properties:
+                old_verdict: {$ref: '#/components/schemas/Verdict'}
+                verdict: {$ref: '#/components/schemas/Verdict'}
+                detail: {type: string}
+                issued_amps: {type: [number, 'null']}
+                issued_phases: {type: [integer, 'null']}
+                measured: {$ref: '#/components/schemas/Measured'}
+
+    LimitExpiredEvent:
+      description: A desired limit's TTL lapsed; the connector reverts to the default.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: limit_expired}
+            data:
+              type: object
+              required: [had_amps, had_phases, set_by, now_amps, now_phases]
+              properties:
+                had_amps: {type: number}
+                had_phases: {$ref: '#/components/schemas/Phases'}
+                set_by: {type: [string, 'null']}
+                now_amps: {type: number}
+                now_phases: {$ref: '#/components/schemas/Phases'}
+
+    LimitDivergenceEvent:
+      description: '`under` or `phase_mismatch` persisted after the one re-send.'
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: limit_divergence}
+            data:
+              type: object
+              required: [issued_amps, issued_phases, measured, verdict, resends]
+              properties:
+                issued_amps: {type: number}
+                issued_phases: {$ref: '#/components/schemas/Phases'}
+                measured: {$ref: '#/components/schemas/Measured'}
+                verdict:
+                  type: string
+                  enum: [under, phase_mismatch]
+                resends: {type: integer}
+
+    CommandEvent:
+      description: |
+        Every REST-initiated OCPP call (start/stop/unlock/raw, and the
+        `ChangeConfiguration` of `auth/rotate`), and the gateway's own
+        `TriggerMessage(MeterValues)` after a limit change (`caller:
+        "ocpp-rest"`, with `connector_id` and `transaction_id`). Limits are
+        covered by `limit_sent`. An `AuthorizationKey` value in `args` is
+        `"<redacted>"`.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: command}
+            data:
+              type: object
+              required: [action, args, result, caller]
+              properties:
+                action:
+                  type: string
+                  description: The OCPP action, e.g. `RemoteStartTransaction`.
+                args:
+                  type: object
+                  additionalProperties: true
+                  description: The call's arguments, snake_case.
+                result:
+                  type: object
+                  additionalProperties: true
+                  description: The box's response (snake_case), or `{error, status}` when the call failed (`status` is the HTTP status the REST call got).
+                caller:
+                  type: [string, 'null']
+      example:
+        seq: 9
+        ts: '2026-10-21T18:01:31.990000+00:00'
+        chargepoint_id: SIM-AURA-1
+        connector_id: null
+        transaction_id: null
+        event: command
+        data:
+          action: RemoteStartTransaction
+          args: {id_tag: LABB, connector_id: 1}
+          result: {status: Accepted}
+          caller: rest
+
+    AuthKeyEvent:
+      description: |
+        A box's key changed state. `pending`: the box may hold a new key from
+        `auth/rotate` (`box_status` is its answer); `rejected`: it said
+        `Rejected` or `NotSupported`; `active`: it connected with the new key,
+        which is now required; `unused`: it got in without the new key within
+        `AUTH_KEY_CONFIRM_S` and the old requirement stays; `released`: it was
+        refused that long and no key is required any more; `set`, `cleared`:
+        `PUT /chargers/{id}` with `auth_key`. `box_status` is null except for
+        `pending` and `rejected`.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: auth_key}
+            data:
+              type: object
+              required: [change, box_status]
+              properties:
+                change:
+                  type: string
+                  enum: [pending, rejected, active, unused, released, set, cleared]
+                box_status: {type: [string, 'null']}
+
+    ErrorEvent:
+      description: 'Failed handshake auth (`where: handshake`), a failed `GetConfiguration`, connector error codes (`where: StatusNotification`).'
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: error}
+            data:
+              type: object
+              required: [where, message]
+              properties:
+                where: {type: string}
+                message: {type: string}
+
+    # --- sim mode -------------------------------------------------------------
+
+    SimPlugRequest:
+      type: object
+      properties:
+        id_tag:
+          type: [string, 'null']
+          description: An RFID swipe; without it the car only plugs in.
+        max_amps:
+          type: [number, 'null']
+          exclusiveMinimum: 0
+          description: What the car takes (default 32).
+        phases:
+          type: [integer, 'null']
+          enum: [1, 3, null]
+          description: What the car uses (default 3).
+        full_after_wh:
+          type: [number, 'null']
+          minimum: 0
+          description: Ramp the current down after this many Wh; `0` = full now, `null` = never.
+    SimCarRequest:
+      type: object
+      properties:
+        max_amps:
+          type: [number, 'null']
+          exclusiveMinimum: 0
+        phases:
+          type: [integer, 'null']
+          enum: [1, 3, null]
+        full_after_wh:
+          type: [number, 'null']
+          minimum: 0
+          description: '`0` = full now, `null` = never; leave it out to keep the current setting.'
+    SimConnectorState:
+      type: object
+      description: The simulator's view of one connector (debugging data).
+      required: [connector, status, tx_id, id_tag, plugged, car, energy_wh, session_wh, effective, currents]
+      properties:
+        connector: {type: integer}
+        status: {type: string}
+        tx_id: {type: [integer, 'null']}
+        id_tag: {type: [string, 'null']}
+        plugged: {type: boolean}
+        car:
+          type: object
+          required: [max_amps, phases, full_after_wh]
+          properties:
+            max_amps: {type: number}
+            phases: {type: integer}
+            full_after_wh: {type: [number, 'null']}
+        energy_wh: {type: integer}
+        session_wh: {type: [integer, 'null']}
+        effective:
+          description: The profile the simulated box is running for this transaction, or `null`.
+          type: [object, 'null']
+          properties:
+            amps: {type: number}
+            phases: {type: integer}
+            profile_id: {type: integer}
+            stack_level: {type: integer}
+            period_index: {type: integer}
+            periods: {type: integer}
+        currents:
+          type: array
+          items: {type: number}
+          description: The last phase currents drawn, L1..L3.
+    SimBoxState:
+      type: object
+      description: A simulated box's state, for debugging. Fields beyond those listed may come and go.
+      required: [cp_id, connected, link, profiles, connectors]
+      properties:
+        cp_id: {type: string}
+        connected: {type: boolean}
+        link:
+          type: string
+          enum: [up, silent, closed]
+        boots_sent: {type: integer}
+        connections: {type: integer}
+        last_handshake_status: {type: [integer, 'null']}
+        last_error: {type: [string, 'null']}
+        calls:
+          type: object
+          additionalProperties: true
+        profiles:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        profiles_received: {type: integer}
+        meter_values_sent: {type: integer}
+        triggers_received: {type: integer}
+        received_calls:
+          type: array
+          items: {type: string}
+        connectors:
+          type: object
+          description: Keyed by connector number as a string.
+          additionalProperties:
+            $ref: '#/components/schemas/SimConnectorState'
+    SimLink:
+      type: object
+      required: [id, link]
+      properties:
+        id: {type: string}
+        link:
+          type: string
+          enum: [up, silent, closed]
