@@ -352,9 +352,5 @@ class Store:
         row = await self.db.fetchone("SELECT COALESCE(MAX(seq), 0) AS seq FROM events")
         return int(row["seq"])
 
-    async def last_event(self, event: str) -> dict | None:
-        return await self.db.fetchone(
-            "SELECT * FROM events WHERE event = ? ORDER BY seq DESC LIMIT 1", (event,))
-
     async def get_event(self, seq: int) -> dict | None:
         return await self.db.fetchone("SELECT * FROM events WHERE seq = ?", (seq,))

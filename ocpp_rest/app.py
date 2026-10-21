@@ -65,7 +65,6 @@ class Service:
         applied = await self.db.migrate()
         if applied:
             log.info("migrations applied: %s", ", ".join(applied))
-        await self.gw.close_lost_window()
         self.runner = web.AppRunner(make_app(self.gw, self.sim), access_log=None)
         await self.runner.setup()
         site = web.TCPSite(self.runner, self.settings.rest_host, self.settings.rest_port)

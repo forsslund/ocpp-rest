@@ -79,18 +79,6 @@ class CpState:
         return feature_profile in {p.strip() for p in str(raw).split(",")}
 
 
-@dataclass
-class AdmissionWindow:
-    """POST /admission/open: unknown ids are admitted as in open mode until
-    `deadline` (monotonic). In memory only; a restart closes it."""
-    opened_at: datetime
-    until: datetime
-    deadline: float
-    for_s: float
-    caller: str
-    admitted: list[str] = field(default_factory=list)
-
-
 def _f(value):
     return None if value is None else float(value)
 
@@ -116,9 +104,10 @@ class Gateway:
         # cp -> [first, last, count] of refused handshakes while a key is pending
         self._key_refused: dict[str, list] = {}
         self.rate_limit_exempt: frozenset[str] = frozenset()   # --sim boxes (all from loopback)
-        self._window: AdmissionWindow | None = None
-        self._window_task: asyncio.Task | None = None
-        self._window_moved = asyncio.Event()     # wakes the expiry task: moved or closed
+        # POST /admission/open: unknown ids admitted until this monotonic
+        # deadline (closed mode). In memory only; a restart closes it.
+        self._open_until: float | None = None
+        self._open_until_at: datetime | None = None     # the same, wall clock, for display
         self._register_locks: dict[str, asyncio.Lock] = {}
         self.started_at = self.now()
 
@@ -195,23 +184,18 @@ class Gateway:
         row = await self.store.get_chargepoint(cp_id)
         created = row is None
         if row is None:
-            window = self._window if self.window_open() else None
-            if self.settings.admission != "open" and window is None:
+            via_window = self.settings.admission != "open"
+            if via_window and not self.window_open():
                 return await refuse(404, "unknown charge point", "closed")
             # Spam protection: a bound on unclaimed rows in total, and on new
             # ids per remote address per hour (sliding window, in memory).
             if await self.store.count_unclaimed() >= self.settings.max_unclaimed:
                 return await refuse(429, "too many unclaimed charge points", "max_unclaimed")
-            via_window = self.settings.admission != "open"
-            if via_window:
-                window = self._window if self.window_open() else None   # again, after the await
-                if window is None:
-                    return await refuse(404, "unknown charge point", "closed")
+            if via_window and not self.window_open():                 # again, after the await
+                return await refuse(404, "unknown charge point", "closed")
             if cp_id not in self.rate_limit_exempt and not self._new_id_allowed(remote_address):
                 return await refuse(429, "too many new charge points from this address", "rate_limited")
             row = await self.store.admit_unknown_chargepoint(cp_id, remote_address, self.now())
-            if via_window and row["allowed"] and cp_id not in window.admitted:
-                window.admitted.append(cp_id)
             log.info("%s: unknown charge point admitted unclaimed from %s%s -- claim it with "
                      "PUT /chargers/%s", cp_id, remote_address,
                      " (admission window)" if via_window else "", cp_id)
@@ -224,11 +208,8 @@ class Gateway:
             # ran open (a bot, a guessed serial) or during an earlier window
             # gets in again only while a window is open. A connection already
             # up when the window ends is left alone until it reconnects.
-            window = self._window if self.window_open() else None
-            if window is None:
+            if not self.window_open():
                 return await refuse(404, "unknown charge point", "unclaimed")
-            if cp_id not in window.admitted:
-                window.admitted.append(cp_id)
         if row["auth_key_hash"] or row["auth_key_pending_hash"]:
             creds = parse_basic_auth(auth_header)
             async with self._key_lock(cp_id):
@@ -860,25 +841,23 @@ class Gateway:
     # --- the admission window (REST) ---------------------------------------
 
     def window_open(self) -> bool:
-        w = self._window
-        return w is not None and time.monotonic() < w.deadline
+        return self._open_until is not None and time.monotonic() < self._open_until
 
     def admission_json(self) -> dict:
-        w = self._window if self.window_open() else None
+        is_open = self.window_open()
         return {
             "default": self.settings.admission,
-            "effective": "open" if self.settings.admission == "open" or w is not None else "closed",
-            "window": None if w is None else {
-                "opened_at": w.opened_at, "until": w.until, "for_s": w.for_s,
-                "remaining_s": round(max(0.0, w.deadline - time.monotonic()), 1),
-                "caller": w.caller, "admitted": list(w.admitted)},
+            "effective": "open" if self.settings.admission == "open" or is_open else "closed",
+            "window": {"until": self._open_until_at,
+                       "remaining_s": round(self._open_until - time.monotonic(), 1)} if is_open else None,
             "window_max_s": self.settings.admission_window_max_s,
         }
 
     async def open_admission(self, for_s, caller: str = "rest") -> dict:
-        """Admit unknown ids for `for_s` seconds, as in open mode (spam limits
-        included). Opening an open window moves its end, either way, and keeps
-        its list of admitted ids. Only meaningful with OCPP_ADMISSION=closed."""
+        """Admit unknown ids (and unclaimed rows) for `for_s` seconds, as in
+        open mode, spam limits included. Opening an open window moves its
+        end, either way. Only meaningful with OCPP_ADMISSION=closed. There is
+        no timer: admission compares with the deadline."""
         limit = self.settings.admission_window_max_s
         if self.settings.admission == "open":
             raise GatewayError("admission is open already (OCPP_ADMISSION=open); a window changes nothing", 409)
@@ -890,76 +869,24 @@ class Gateway:
             raise GatewayError("for_s must be a number of seconds")
         if not 0 < for_s <= limit:
             raise GatewayError(f"for_s must be more than 0 and at most {limit:g} (OCPP_ADMISSION_WINDOW_MAX_S)")
-        if self._window is not None and not self.window_open():
-            await self._close_window("expired")         # ran out; the expiry task has not seen it yet
-        now = self.now()
-        until = now + timedelta(seconds=for_s)
+        until = self.now() + timedelta(seconds=for_s)
         deadline = time.monotonic() + for_s
         # The event first: if it cannot be written, the request fails and no
         # window is open behind the error.
         await self.events.emit("admission", None, change="opened", until=until, for_s=for_s, caller=caller)
-        w = self._window
-        if w is None:
-            w = self._window = AdmissionWindow(now, until, deadline, for_s, caller)
-        else:
-            w.until, w.deadline, w.for_s, w.caller = until, deadline, for_s, caller
-        self._window_moved.set()
-        if self._window_task is None or self._window_task.done():
-            self._window_task = self.spawn(self._window_expiry(), name="admission_window")
+        self._open_until, self._open_until_at = deadline, until
         log.warning("admission window OPEN until %s (%g s, by %s): unknown charge points are admitted",
                     until.isoformat(timespec="seconds"), for_s, caller)
         return self.admission_json()
 
     async def close_admission(self, caller: str = "rest") -> dict:
-        """Close the window now. Idempotent: no window, no event. The answer
-        adds `closed`: the window this call closed, or null."""
-        closed = None
-        if self._window is not None:
-            still_open = self.window_open()
-            w = await self._close_window("closed" if still_open else "expired", caller if still_open else None)
-            if w is not None and still_open:
-                closed = {"opened_at": w.opened_at, "until": w.until, "for_s": w.for_s,
-                          "admitted": list(w.admitted)}
-        return {**self.admission_json(), "closed": closed}
-
-    async def _close_window(self, change: str, caller: str | None = None) -> AdmissionWindow | None:
-        w, self._window = self._window, None
-        if w is None:
-            return None
-        self._window_moved.set()
-        log.warning("admission window %s (by %s); admitted during it: %s", change, caller or "-",
-                    ", ".join(w.admitted) or "none")
-        await self.events.emit("admission", None, change=change, until=w.until, for_s=w.for_s,
-                               caller=caller, admitted=list(w.admitted))
-        return w
-
-    async def _window_expiry(self) -> None:
-        """Closes the window at its deadline. One task at a time; it follows
-        a window that is moved, re-opened or closed meanwhile."""
-        while (w := self._window) is not None:
-            wait = w.deadline - time.monotonic()
-            if wait <= 0:
-                # Not `return`: a window opened while this event is written
-                # has no other task to close it.
-                await self._close_window("expired")
-                continue
-            self._window_moved.clear()
-            try:
-                await asyncio.wait_for(self._window_moved.wait(), wait)
-            except TimeoutError:
-                pass
-
-    async def close_lost_window(self) -> None:
-        """At startup, before the REST API listens: a window that was open
-        when the gateway stopped is gone (it lives in memory). Say so in the
-        log, so that a consumer following `admission` events does not believe
-        it is still open."""
-        last = await self.store.last_event("admission")
-        if last is not None and (last.get("data") or {}).get("change") == "opened":
-            log.warning("the admission window open before the restart is closed")
-            data = last["data"]
-            await self.events.emit("admission", None, change="lost", until=data.get("until"),
-                                   for_s=data.get("for_s"))
+        """Close the window now. Idempotent: no open window, no event."""
+        was_open = self.window_open()
+        self._open_until = self._open_until_at = None
+        if was_open:
+            log.warning("admission window closed by %s", caller)
+            await self.events.emit("admission", None, change="closed", caller=caller)
+        return {**self.admission_json(), "closed": was_open}
 
     async def delete_chargepoint(self, cp_id: str) -> None:
         if not await self.store.delete_chargepoint(cp_id):

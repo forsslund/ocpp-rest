@@ -18,7 +18,7 @@ async def admission_events(api: Api) -> list[dict]:
 
 # --- the admission window -----------------------------------------------------
 
-async def test_window_admits_unknown_ids_then_expires(service_factory, simbox_factory):
+async def test_window_admits_unknown_ids_until_its_deadline(service_factory, simbox_factory):
     svc = await service_factory(admission="closed", new_ids_per_ip_per_hour=1, admission_window_max_s=60)
     api = await Api(svc.rest_url).open()
     try:
@@ -33,11 +33,9 @@ async def test_window_admits_unknown_ids_then_expires(service_factory, simbox_fa
 
         st, a = await api.post("/admission/open", {"for_s": 1.5}, headers={"X-Caller": "installer"})
         assert st == 200 and a["effective"] == "open" and a["default"] == "closed"
-        assert a["window"]["for_s"] == 1.5 and 0 < a["window"]["remaining_s"] <= 1.5
-        assert a["window"]["caller"] == "installer" and a["window"]["admitted"] == []
-        opened = (await admission_events(api))[0]
-        assert opened["change"] == "opened" and opened["for_s"] == 1.5 and opened["caller"] == "installer"
-        assert opened["until"] == a["window"]["until"] and opened["admitted"] is None
+        assert 0 < a["window"]["remaining_s"] <= 1.5 and a["window"]["until"]
+        assert await admission_events(api) == [{"change": "opened", "until": a["window"]["until"],
+                                                "for_s": 1.5, "caller": "installer"}]
 
         # An unknown id gets in as in open mode, and the spam limits hold.
         box = await simbox_factory(svc, cp_id="SIM-NEW-1", admit=False)
@@ -46,22 +44,18 @@ async def test_window_admits_unknown_ids_then_expires(service_factory, simbox_fa
         assert ev["data"]["admitted"] is True and ev["data"]["reason"] == "window"
         second = await simbox_factory(svc, cp_id="SIM-NEW-2", admit=False, reconnect_delay=30)
         assert second.last_handshake_status == 429                                 # one new id per address
-        assert (await api.get("/admission"))[1]["window"]["admitted"] == ["SIM-NEW-1"]
 
-        # It closes by itself.
-        closed = await wait_for(lambda: _change(api, "expired"), timeout=5, msg="window expiry")
-        assert closed["admitted"] == ["SIM-NEW-1"] and closed["caller"] is None
-        assert closed["until"] == opened["until"]
-        st, a = await api.get("/admission")
-        assert a["effective"] == "closed" and a["window"] is None
+        # At the deadline it is closed: no timer, no event.
+        await wait_for(lambda: _effective(api, "closed"), timeout=5, msg="past the deadline")
+        assert (await api.get("/admission"))[1]["window"] is None
         third = await simbox_factory(svc, cp_id="SIM-NEW-3", admit=False, reconnect_delay=30)
         assert third.last_handshake_status == 404
         ev = await wait_event(api, "unknown_chargepoint", chargepoint_id="SIM-NEW-3")
         assert ev["data"]["reason"] == "closed"
-        # What got in has a row, unclaimed. Its connection is left alone when the window ends...
+        assert [e["change"] for e in await admission_events(api)] == ["opened"]
+        # What got in has a row, unclaimed. Its connection is left alone after the deadline...
         ch = await api.charger("SIM-NEW-1")
         assert ch["claimed"] is False and ch["connected"]
-        assert [e["change"] for e in await admission_events(api)] == ["opened", "expired"]
         # ...but once it reconnects, closed means claimed boxes only.
         await box.drop_link("close")
         await wait_for(lambda: not box.connected, msg="link down")
@@ -73,11 +67,8 @@ async def test_window_admits_unknown_ids_then_expires(service_factory, simbox_fa
         await api.close()
 
 
-async def _change(api: Api, change: str):
-    for d in await admission_events(api):
-        if d["change"] == change:
-            return d
-    return None
+async def _effective(api: Api, state: str) -> bool:
+    return (await api.get("/admission"))[1]["effective"] == state
 
 
 async def test_window_reopen_moves_the_end_and_close_is_idempotent(service_factory):
@@ -85,55 +76,21 @@ async def test_window_reopen_moves_the_end_and_close_is_idempotent(service_facto
     api = await Api(svc.rest_url).open()
     try:
         st, a = await api.post("/admission/open", {"for_s": 600})
-        assert st == 200 and a["window"]["for_s"] == 600
-        task = svc.gw._window_task
+        assert st == 200 and a["window"]["remaining_s"] > 590
         st, a = await api.post("/admission/open", {"for_s": 0.5})                  # shorter: the end moves
-        assert st == 200 and a["window"]["for_s"] == 0.5 and a["window"]["remaining_s"] <= 0.5
-        assert svc.gw._window_task is task                                         # one expiry task
-        expired = await wait_for(lambda: _change(api, "expired"), timeout=3, msg="expiry at the new end")
-        assert expired["for_s"] == 0.5 and task.done()
+        assert st == 200 and a["window"]["remaining_s"] <= 0.5
+        await wait_for(lambda: _effective(api, "closed"), timeout=3, msg="closed at the new end")
 
-        st, a = await api.post("/admission/open", {"for_s": 600})
-        assert st == 200 and a["window"]["admitted"] == []                         # a fresh window
-        task = svc.gw._window_task
+        assert (await api.post("/admission/open", {"for_s": 600}))[0] == 200
         st, a = await api.post("/admission/close", headers={"X-Caller": "cpms"})
-        assert st == 200 and a["effective"] == "closed" and a["window"] is None
-        assert a["closed"]["for_s"] == 600 and a["closed"]["admitted"] == []
+        assert st == 200 and a["effective"] == "closed" and a["window"] is None and a["closed"] is True
         st, a = await api.post("/admission/close")                                 # nothing open: no event
-        assert st == 200 and a["window"] is None and a["closed"] is None
+        assert st == 200 and a["window"] is None and a["closed"] is False
         ev = await admission_events(api)
-        assert [e["change"] for e in ev] == ["opened", "opened", "expired", "opened", "closed"]
-        assert ev[4]["caller"] == "cpms" and ev[4]["admitted"] == [] and ev[4]["for_s"] == 600
-        await asyncio.sleep(0.1)
-        assert task.done()                                                         # it followed the close
+        assert [e["change"] for e in ev] == ["opened", "opened", "opened", "closed"]
+        assert ev[3] == {"change": "closed", "until": None, "for_s": None, "caller": "cpms"}
     finally:
         await api.close()
-
-
-async def test_a_window_opened_while_the_expiry_is_written_still_expires():
-    """The expiry task writes `expired` (an await); a window opened meanwhile must not be orphaned."""
-    gate = asyncio.Event()
-    written: list[str] = []
-
-    class SlowStore:
-        async def insert_event(self, ts, cp_id, connector_id, transaction_id, event, data):
-            if data["change"] == "expired" and not written.count("expired"):
-                await gate.wait()
-            written.append(data["change"])
-            return len(written)
-
-    gw = Gateway(make_settings(admission="closed"), store=SlowStore())
-    try:
-        await gw.open_admission(0.05)
-        await wait_for(lambda: gw._window is None, timeout=2, msg="the first window ran out")
-        await gw.open_admission(0.1)                        # while `expired` is still being written
-        gate.set()
-        await wait_for(lambda: written.count("expired") == 2, timeout=2, msg="the second window expires")
-        assert written == ["opened", "opened", "expired", "expired"] or \
-            written == ["opened", "expired", "opened", "expired"]
-        assert gw._window is None
-    finally:
-        await gw.stop_background()
 
 
 async def test_no_window_when_the_opened_event_cannot_be_written():
@@ -144,7 +101,7 @@ async def test_no_window_when_the_opened_event_cannot_be_written():
     gw = Gateway(make_settings(admission="closed"), store=BrokenStore())
     with pytest.raises(OSError):
         await gw.open_admission(600)
-    assert gw._window is None and not gw.window_open() and gw._window_task is None
+    assert not gw.window_open() and gw.admission_json()["window"] is None
 
 
 async def test_window_in_open_mode_is_refused(service, api):
@@ -154,7 +111,7 @@ async def test_window_in_open_mode_is_refused(service, api):
     assert st == 409 and "open already" in body["error"]
 
 
-async def test_a_restart_loses_the_window_and_says_so(isolated_dir):
+async def test_a_restart_closes_the_window(isolated_dir):
     settings = make_settings(admission="closed")
     svc = Service(settings)
     await svc.start()
@@ -170,16 +127,7 @@ async def test_a_restart_loses_the_window_and_says_so(isolated_dir):
         api = await Api(svc.rest_url).open()
         st, a = await api.get("/admission")
         assert a["effective"] == "closed" and a["window"] is None
-        ev = await admission_events(api)
-        assert [e["change"] for e in ev] == ["opened", "lost"] and ev[1]["for_s"] == 600
-        await api.close()
-    finally:
-        await svc.stop()
-    svc = Service(settings)                                # a second restart says nothing more
-    await svc.start()
-    try:
-        api = await Api(svc.rest_url).open()
-        assert [e["change"] for e in await admission_events(api)] == ["opened", "lost"]
+        assert [e["change"] for e in await admission_events(api)] == ["opened"]     # `until` says when
         await api.close()
     finally:
         await svc.stop()
@@ -328,9 +276,8 @@ async def test_closed_admits_claimed_boxes_and_unclaimed_rows_only_in_a_window(i
 
         assert (await api.post("/admission/open", {"for_s": 600}))[0] == 200
         await wait_for(lambda: stranger.connected, msg="the unclaimed row admitted during a window")
-        assert (await api.get("/admission"))[1]["window"]["admitted"] == ["SIM-BOT-1"]
         st, a = await api.post("/admission/close")
-        assert a["closed"]["admitted"] == ["SIM-BOT-1"]
+        assert a["closed"] is True
 
         # A claimed box reconnects with no window; the unclaimed one does not.
         for b in (ours, stranger):
