@@ -48,16 +48,6 @@ class Settings:
     # a restart closes it. An hour covers a site visit; open it again for more.
     admission_window_max_s: float = 3600.0
 
-    # A new connection for an id supersedes the live one (a 4G box comes back
-    # from a new address while its old socket is half-open). An impostor using
-    # the id shows as ping-pong: an address that was superseded comes back
-    # and supersedes in turn. SUPERSEDE_ALARM_RETURNS such returns within
-    # SUPERSEDE_WINDOW_S flag the `superseded` event as suspicious. One address
-    # change is no return, and one half-open socket (same address) neither;
-    # a single A->B->A is one return and does not alarm, A->B->A->B does.
-    supersede_window_s: float = 3600.0
-    supersede_alarm_returns: int = 2
-
     # Dev convenience. Logged loudly at startup when on.
     accept_all_tags: bool = False      # answer every Authorize with Accepted
 
@@ -149,8 +139,6 @@ class Settings:
         s.max_unclaimed = int(e.get("OCPP_MAX_UNCLAIMED", s.max_unclaimed))
         s.new_ids_per_ip_per_hour = int(e.get("OCPP_NEW_IDS_PER_IP_PER_HOUR", s.new_ids_per_ip_per_hour))
         s.admission_window_max_s = float(e.get("OCPP_ADMISSION_WINDOW_MAX_S", s.admission_window_max_s))
-        s.supersede_window_s = float(e.get("SUPERSEDE_WINDOW_S", s.supersede_window_s))
-        s.supersede_alarm_returns = int(e.get("SUPERSEDE_ALARM_RETURNS", s.supersede_alarm_returns))
         s.trusted_proxies = frozenset(a.strip() for a in e.get("TRUSTED_PROXIES", "").split(",") if a.strip())
         s.accept_all_tags = _bool(e.get("OCPP_ACCEPT_ALL_TAGS"), s.accept_all_tags)
         s.default_amps = float(e.get("DEFAULT_AMPS", s.default_amps))
@@ -182,8 +170,6 @@ class Settings:
             raise ValueError("OCPP_ADMISSION must be open or closed")
         if self.admission_window_max_s <= 0:
             raise ValueError("OCPP_ADMISSION_WINDOW_MAX_S must be positive")
-        if self.supersede_window_s <= 0 or self.supersede_alarm_returns < 1:
-            raise ValueError("SUPERSEDE_WINDOW_S must be positive and SUPERSEDE_ALARM_RETURNS at least 1")
         if self.auth_key_confirm_s <= self.auth_key_close_after_s:
             raise ValueError("AUTH_KEY_CONFIRM_S must be larger than AUTH_KEY_CLOSE_AFTER_S")
         if self.default_phases not in (1, 3) or self.safety_fallback_phases not in (1, 3):

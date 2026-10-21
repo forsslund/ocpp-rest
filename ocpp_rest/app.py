@@ -124,7 +124,7 @@ class Service:
                 and peer not in self._untrusted_forwarders and len(self._untrusted_forwarders) < 16):
             # Behind a proxy that is not in TRUSTED_PROXIES every box has the
             # proxy's address: the per-address limit counts them as one, and
-            # the supersede alarm cannot see two parties alternate.
+            # `superseded` cannot tell old and new apart.
             self._untrusted_forwarders.add(peer)
             log.warning("ignored X-Forwarded-For from untrusted peer %s (not in TRUSTED_PROXIES)", peer)
         return client_address(peer, request.headers, self.settings.trusted_proxies)

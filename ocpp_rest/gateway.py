@@ -119,8 +119,6 @@ class Gateway:
         self._window: AdmissionWindow | None = None
         self._window_task: asyncio.Task | None = None
         self._window_moved = asyncio.Event()     # wakes the expiry task: moved or closed
-        # cp -> (monotonic time, old address, new address) of recent supersedes
-        self._supersedes: dict[str, deque[tuple[float, str | None, str | None]]] = {}
         self._register_locks: dict[str, asyncio.Lock] = {}
         self.started_at = self.now()
 
@@ -294,22 +292,12 @@ class Gateway:
         if old is not None and old is not cp:
             # Dawn came back from a new LTE IP while the dead socket was still
             # open; the old one reported its close eight minutes later. So the
-            # newer connection wins -- but an impostor with the id wins too,
-            # and then the two kick each other out (`superseded`, suspicious).
-            recent, returns = self._note_supersede(cp.id, old.remote_address, cp.remote_address)
-            suspicious = returns >= self.settings.supersede_alarm_returns
+            # newer connection wins, and `superseded` records who replaced whom.
             superseded = {"old_remote_address": old.remote_address,
                           "new_remote_address": cp.remote_address,
-                          "old_connected_at": old.connected_at, "old_silence_s": round(old.silence(), 1),
-                          "recent": recent, "returns": returns, "suspicious": suspicious}
-            if suspicious:
-                log.warning("%s: SUSPICIOUS -- superseded %s times in %g s, addresses alternating "
-                            "(now %s replaces %s): two parties may be using this id",
-                            cp.id, recent, self.settings.supersede_window_s, cp.remote_address,
-                            old.remote_address)
-            else:
-                log.warning("%s: new connection from %s supersedes the one from %s",
-                            cp.id, cp.remote_address, old.remote_address)
+                          "old_connected_at": old.connected_at, "old_silence_s": round(old.silence(), 1)}
+            log.warning("%s: new connection from %s supersedes the one from %s",
+                        cp.id, cp.remote_address, old.remote_address)
             old.superseded = True
             self.spawn(old.close("superseded by a newer connection"), name=f"close_old:{cp.id}")
         self.connections[cp.id] = cp
@@ -322,28 +310,6 @@ class Gateway:
             await self.events.emit("superseded", cp.id, auth_key_status=status,
                                    has_auth_key=bool(getattr(cp, "key_ok", False)), **superseded)
         await self.events.emit("connected", cp.id, remote_address=cp.remote_address)
-
-    def _note_supersede(self, cp_id: str, old_address, new_address) -> tuple[int, int]:
-        """Record a supersede; return (supersedes, returns) within
-        SUPERSEDE_WINDOW_S. A *return* is strict ping-pong: the new address
-        is the one the previous supersede pushed out (A->B, then B->A).
-        Supersedes within one address (a half-open socket, A->A) or with an
-        unknown address are skipped when looking for the previous one. A 4G
-        box rotating through addresses (A->B, B->C, C->A, A->B) makes none;
-        two parties sharing the id make one per round."""
-        now = time.monotonic()
-        hist = self._supersedes.setdefault(cp_id, deque())
-        while hist and now - hist[0][0] > self.settings.supersede_window_s:
-            hist.popleft()
-        hist.append((now, old_address, new_address))
-        returns, previous_old = 0, None
-        for _, old, new in hist:
-            if old == new or old is None or new is None:
-                continue
-            if new == previous_old:
-                returns += 1
-            previous_old = old
-        return len(hist), returns
 
     async def unregister(self, cp, reason) -> None:
         # Clean up per connection, not per id: a stale socket's cleanup must

@@ -70,8 +70,8 @@ rest is covered by the test suite against the simulator.
 - Limits on unclaimed boxes and on new ids per remote address per hour.
 - Closed admission with a time-limited open window for commissioning
   (`POST /admission/open`), in memory, closed by itself.
-- An alarm when two parties use one charge point id and keep superseding
-  each other (`superseded`, `suspicious`).
+- A `superseded` event, with both addresses, whenever a new connection
+  replaces a box's live one.
 - Safety net: every profile is a dead-man schedule, so a box drops to 6 A on
   one phase by itself if the gateway goes away *(verified on hardware)*.
 
@@ -134,9 +134,7 @@ curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/plug -d '{"max_amps":
 | `OCPP_ADMISSION_WINDOW_MAX_S` | `3600` | closed mode: the longest admission window `POST /admission/open` accepts |
 | `OCPP_MAX_UNCLAIMED` | `200` | open mode: total unclaimed rows before further unknown boxes get 429 |
 | `OCPP_NEW_IDS_PER_IP_PER_HOUR` | `10` | open mode: new ids admitted per remote address per hour (sliding window, in memory) |
-| `TRUSTED_PROXIES` | – | comma-separated addresses of reverse proxies (e.g. Apache terminating `wss://`) whose `X-Forwarded-For` gives the box's real address; without it every box behind the proxy shares the proxy's address and its per-address limit, and the supersede alarm cannot tell two parties apart. An `X-Forwarded-For` from an address not listed is ignored with a warning (once per address) |
-| `SUPERSEDE_WINDOW_S` | `3600` | how far back the supersede alarm looks (see "Two parties with one id") |
-| `SUPERSEDE_ALARM_RETURNS` | `2` | returns within `SUPERSEDE_WINDOW_S` that make a `superseded` event `suspicious` |
+| `TRUSTED_PROXIES` | – | comma-separated addresses of reverse proxies (e.g. Apache terminating `wss://`) whose `X-Forwarded-For` gives the box's real address; without it every box behind the proxy shares the proxy's address and its per-address limit, and `superseded` shows the proxy as both addresses. An `X-Forwarded-For` from an address not listed is ignored with a warning (once per address) |
 | `OCPP_ACCEPT_ALL_TAGS` | `false` | dev: every `Authorize`/`StartTransaction` is `Accepted` |
 | `DEFAULT_AMPS` / `DEFAULT_PHASES` | `6` / `3` | limit issued when no desired limit exists |
 | `DEFAULT_LIMIT_TTL_S` | `300` | TTL of a `PUT …/limit` without `ttl_s` (`ttl_s: 0` = never expires) |
@@ -277,49 +275,22 @@ curl -s -X POST localhost:8080/admission/close                           # done 
   never left believing a window is open. `GET /admission` is the truth.
 - In `open` mode a window changes nothing; `POST /admission/open` is 409.
 
-### Two parties with one id
+### Superseded connections
 
 A new connection for an id **supersedes** the live one, and the old socket
 is closed: real boxes come back over a fresh socket while the old one is
 half-open (Dawn returned from a new 4G address while its dead socket stayed
-open for eight minutes). That stays. But it also means anyone presenting a
-box's id takes the box's place, and the box takes it back on its next
-reconnect: two parties kicking each other out.
+open for eight minutes). Every supersede emits `superseded` with the old
+and new remote addresses (behind a proxy only if it is in
+`TRUSTED_PROXIES`; otherwise both are the proxy's address), how long the
+old connection had been silent, the box's `auth_key_status`, and whether
+the new connection presented a valid key (`has_auth_key`).
 
-Every supersede emits `superseded` with the old and new remote addresses
-(behind a proxy only if it is in `TRUSTED_PROXIES`; otherwise both are the
-proxy's address), how long the old connection had been silent, the box's
-`auth_key_status`, whether the new connection presented a valid key
-(`has_auth_key`), and two counts over the last `SUPERSEDE_WINDOW_S` (an
-hour): `recent`, the supersedes of this id, and `returns`, strict
-ping-pong: supersedes whose new address is the one the *previous*
-supersede pushed out (A→B, then B→A). Supersedes within one address (A→A)
-are skipped when finding the previous one. `suspicious` is
-`returns ≥ SUPERSEDE_ALARM_RETURNS` (2), and is logged as a warning.
-
-Why these numbers: a 4G box whose address changes makes A→B, later B→C —
-no returns, and neither does one rotating through addresses and coming
-back to an old one (A→B, B→C, C→A, A→B). A half-open socket makes A→A — no
-return. A carrier that hands the previous address straight back once makes
-one return, below the threshold. Two parties make one return per round:
-R→X, X→R (1), R→X (2) alarms on the third supersede; an impostor that
-changes address every time (R→X1, X1→R, R→X2, X2→R) alarms on the fourth.
-Aura reconnects within about three minutes, so an impostor that keeps
-trying is flagged within minutes; one that tries every twenty minutes
-still within the hour. The history is in memory and per id; a restart
-forgets it.
-
-Limits: an impostor that strikes less often than once per
-`SUPERSEDE_WINDOW_S` never makes two returns inside the window and never
-alarms; each strike still shows as a `superseded` event (and in LeanCPMS
-as a superseded connection for a day).
-
-A box with an active key (Basic Auth) is already protected: a party without
-the key gets 401 and never supersedes it. The alarm fires regardless of
-`auth_key_status`, because a ping-pong with the key means the key has
-leaked (or two boxes were given the same id). Two parties behind one
-address (or behind a proxy missing from `TRUSTED_PROXIES`) look like
-half-open sockets and are not flagged; the `superseded` events still show.
+This also means that anyone presenting a box's id takes its place. A box
+with an active key (Basic Auth) is protected from that: a party without the
+key gets 401 and never supersedes it. The gateway raises no alarm of its
+own; the `superseded` events carry what a consumer needs to spot two
+parties replacing each other.
 
 Per-box Basic Auth is opt-in and comes after the claim, so "does it connect
 at all?" never competes with "is the key right?". Either set a key the box
@@ -402,7 +373,7 @@ present (`null` when unknown).
 | `boot` | `{vendor, model, firmware, serial, meter_type, capabilities}` — also after the capability read on a reconnect without `BootNotification` |
 | `disconnected` | `{reason}` |
 | `unknown_chargepoint` | `{remote_address, path, admitted, reason}` — a box we had no row for connected. `admitted: true` (row created unclaimed; `reason` is `null` in open mode, `"window"` during an admission window) or `false` with `reason` ∈ `closed` (unknown id, closed mode), `unclaimed` (a row that was never claimed, closed mode without a window), `max_unclaimed, rate_limited, not_allowed, missing_id` |
-| `superseded` | `{old_remote_address, new_remote_address, old_connected_at, old_silence_s, auth_key_status, has_auth_key, recent, returns, suspicious}` — a new connection for this id replaced a live one, which is closed (no `disconnected` follows for it); `connected` follows. `recent`: supersedes of this id within `SUPERSEDE_WINDOW_S`, this one included; `returns`: those whose new address is the one the previous supersede pushed out (strict ping-pong); `suspicious`: `returns ≥ SUPERSEDE_ALARM_RETURNS`, two parties using one id. `auth_key_status` (`none`, `pending`, `active`) is the box's at that moment; `has_auth_key` is true when the new connection presented a valid key (the active one, or a pending one, which it thereby made active). See "Two parties with one id" |
+| `superseded` | `{old_remote_address, new_remote_address, old_connected_at, old_silence_s, auth_key_status, has_auth_key}` — a new connection for this id replaced a live one, which is closed (no `disconnected` follows for it); `connected` follows. `auth_key_status` (`none`, `pending`, `active`) is the box's at that moment; `has_auth_key` is true when the new connection presented a valid key (the active one, or a pending one, which it thereby made active). See "Superseded connections" |
 | `admission` | `{change, until, for_s, caller, admitted}` — the admission window, `chargepoint_id` null. `change` ∈ `opened` (also when an open window is moved; `until`, `for_s`, `caller` = `X-Caller`), `closed` (`POST /admission/close`; `caller`), `expired` (it ran out), `lost` (emitted at startup: the gateway stopped while it was open). `admitted`: ids admitted during the window (`closed`, `expired`), else `null` |
 | `status_change` | `{old_status, new_status, error_code, info, vendor_error_code}` — connector 0 is the box |
 | `authorize` | `{id_tag, result, source: "authorize"\|"start_transaction"}` |
@@ -510,8 +481,7 @@ All of this follows from the lab results, not from the spec.
   2 × heartbeat interval, regardless of TCP.
 - **Reconnects are per connection:** a stale socket's cleanup never removes
   a newer live connection for the same id (a superseded socket is closed,
-  and `superseded` says so; two parties alternating are flagged
-  `suspicious`).
+  and `superseded` says so).
 - **One outstanding OCPP call per charge point**; calls queue.
 - **Capabilities are read, not configured:** `GetConfiguration` at boot, and
   5 s after a connect without `BootNotification` (Dawn reconnects that way).
@@ -671,7 +641,7 @@ gateway ran `open` (`reason: "unclaimed"`), but they still count against
 the ones you do not recognise (`GET /chargers?claimed=false`, `DELETE`)
 when you switch. Behind a proxy, set `TRUSTED_PROXIES` to its address: without
 it, every box has the proxy's address, the per-address limit counts them as
-one, and the supersede alarm is blind.
+one, and `superseded` cannot tell the old address from the new.
 Systemd or pm2 (`ecosystem.config.js`) keeps it running; the process is
 stateless apart from its SQLite file. Every restart costs the Auras ~3 minutes of
 reconnect backoff, so deploy rarely.
@@ -746,10 +716,10 @@ unchanged limit not being re-sent, the refresh leaving recent profiles alone,
 a `TriggerMessage(MeterValues)` after a changed limit (one per burst, none
 for refreshes, none without `RemoteTrigger` or with `METER_TRIGGER_DELAY_S=0`),
 the admission window (unknown ids admitted with the spam limits, expiry,
-close, a moved end, `lost` after a restart) and the supersede alarm
-(an address change and same-address reconnects stay quiet; two simulated
-boxes with one id ping-pong and alarm on the third supersede, also with a
-leaked key, while a box without the key gets 401),
+close, a moved end, `lost` after a restart, claimed-only under `closed`),
+`superseded` (both addresses behind a simulated proxy, the key presented,
+a party without the key refused with 401, racing registrations kept in
+order),
 event paging and the wire log, the SQLite store (types, gap-free sequence
 across a restart), and sim mode (scenario parsing, plug/unplug/car/drop-link
 driving a session end to end).
@@ -854,7 +824,7 @@ only when it changes (defaults `SAFETY_WINDOW_S` 900, `REFRESH_INTERVAL_S`
 new and exist only in sim mode. Added since: 426 for plain HTTP and
 `TRUSTED_PROXIES` (2026-10-19), `TriggerMessage(MeterValues)` after a
 changed limit (2026-10-20), keys over OCPP with `auth/rotate` (2026-10-21),
-the admission window and the supersede alarm (2026-10-21, simulator only).
+the admission window and the `superseded` event (2026-10-21, simulator only).
 
 Run against hardware since 2026-10-20, on an Aura (fw 155) at a public
 station (`LOGBOOK.md`):
