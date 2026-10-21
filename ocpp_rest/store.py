@@ -85,7 +85,7 @@ class Store:
 
     async def stale_pending_auth_keys(self, older_than: datetime) -> list[dict]:
         return await self.db.fetch(
-            "SELECT id, auth_key_pending_hash FROM chargepoints "
+            "SELECT id, auth_key_pending_hash, auth_key_pending_at FROM chargepoints "
             "WHERE auth_key_pending_hash IS NOT NULL AND auth_key_pending_at < ?", (older_than,))
 
     async def admit_unknown_chargepoint(self, cp_id: str, remote_address, now: datetime) -> dict:

@@ -314,6 +314,42 @@ async def test_away_box_keeps_its_pending_key(service_factory, simbox_factory):
         await api.close()
 
 
+async def test_reboot_required_keeps_the_key_pending_until_the_reboot(service_factory, simbox_factory):
+    svc = await service_factory(auth_key_close_after_s=0.2, auth_key_confirm_s=0.5)
+    api = await Api(svc.rest_url).open()
+    try:
+        box = await simbox_factory(svc, cp_id="SIM-REBOOT", server_auth_key="old", auth_key="old",
+                                   authorization_key="reboot")
+        connections = box.connections
+        st, body = await api.post("/chargers/SIM-REBOOT/auth/rotate")
+        assert body["box_status"] == "RebootRequired" and body["auth_key_status"] == "pending"
+        await asyncio.sleep(1.2)                    # past the confirm window, still on the old connection
+        assert box.connections == connections
+        assert (await api.charger("SIM-REBOOT"))["auth_key_status"] == "pending"
+        await api.post("/chargers/SIM-REBOOT/ocpp/Reset", {"type": "Soft"})
+        ch = await wait_for(charger_pred(api, "SIM-REBOOT", lambda c: c["auth_key_status"] == "active"
+                                         and c["connected"]), timeout=5)
+        assert ch["has_auth_key"]
+    finally:
+        await api.close()
+
+
+async def test_stray_refusal_does_not_release_an_away_box(service_factory, simbox_factory):
+    svc = await service_factory(auth_key_close_after_s=0.2, auth_key_confirm_s=0.5)
+    api = await Api(svc.rest_url).open()
+    try:
+        await api.put("/chargers/SIM-GONE", {"name": "gone", "auth_key": "old"})
+        await svc.gw.store.set_pending_auth_key("SIM-GONE", "scrypt$x", svc.gw.now())
+        stray = await simbox_factory(svc, cp_id="SIM-GONE", admit=False, wait=False, auth_key="guess",
+                                     reconnect_delay=60)
+        await wait_for(lambda: stray.last_handshake_status == 401)
+        await asyncio.sleep(1.2)
+        assert await svc.gw.settle_pending_auth_keys() == 0
+        assert (await api.charger("SIM-GONE"))["has_auth_key"]
+    finally:
+        await api.close()
+
+
 async def test_raw_authorization_key_is_refused(service, api, simbox):
     st, body = await api.post(f"/chargers/{simbox.cfg.cp_id}/ocpp/ChangeConfiguration",
                               {"key": "AuthorizationKey", "value": "41424344"})

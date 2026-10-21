@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from ocpp.exceptions import OCPPError
 from ocpp.v16 import call
 
-from .auth import hash_key, new_auth_key, parse_basic_auth, redact_config, verify_key
+from .auth import hash_key, is_authorization_key, new_auth_key, parse_basic_auth, redact_config, verify_key
 from .config import Settings
 from .events import Events
 from .store import Store
@@ -101,7 +101,8 @@ class Gateway:
         self._last_touch: dict[str, float] = {}
         self._meter_triggers: dict[tuple[str, int], float] = {}   # (cp, connector) -> monotonic due time
         self._key_locks: dict[str, asyncio.Lock] = {}
-        self._key_refused: dict[str, datetime] = {}     # cp -> first refused handshake while a key is pending
+        # cp -> [first, last, count] of refused handshakes while a key is pending
+        self._key_refused: dict[str, list] = {}
         self.rate_limit_exempt: frozenset[str] = frozenset()   # --sim boxes (all from loopback)
         self.started_at = self.now()
 
@@ -206,7 +207,9 @@ class Gateway:
                         await self.events.emit("auth_key", cp_id, change="active")
                 elif active and (creds is None or not verify_key(creds[1], active)):
                     if pending:
-                        self._key_refused.setdefault(cp_id, self.now())
+                        now = self.now()
+                        r = self._key_refused.setdefault(cp_id, [now, now, 0])
+                        r[1], r[2] = now, r[2] + 1
                     log.warning("%s: basic auth failed from %s", cp_id, remote_address)
                     await self.events.emit("error", cp_id, where="handshake",
                                            message=f"basic auth failed from {remote_address}")
@@ -637,7 +640,7 @@ class Gateway:
         cls = getattr(call, action, None)
         if cls is None or not isinstance(cls, type):
             raise GatewayError(f"unknown OCPP action {action}")
-        if action == "ChangeConfiguration" and kwargs.get("key") == "AuthorizationKey":
+        if action == "ChangeConfiguration" and is_authorization_key(kwargs.get("key")):
             # A key set behind the gateway's back locks a box with a key out.
             raise GatewayError("AuthorizationKey goes through POST /chargers/{id}/auth/rotate")
         try:
@@ -700,7 +703,7 @@ class Gateway:
         return self.chargepoint_json(row)
 
     async def rotate_auth_key(self, cp_id: str, caller: str = "rest") -> dict:
-        """Give the box a new key over OCPP (security profile 1 without anyone
+        """Give the box a new key over OCPP (Basic Auth without anyone
         typing a key). The key is generated here and never leaves the gateway
         except to the box; only its hash is stored. One key pending at a time.
 
@@ -739,7 +742,10 @@ class Gateway:
                 log.info("%s: new authorization key -> %s; waiting for a handshake with it",
                          cp_id, box_status)
                 await self.events.emit("auth_key", cp_id, change="pending", box_status=box_status)
-                if box_status == "Accepted":
+                if box_status != "RebootRequired":
+                    # After a timeout or an odd answer a reconnect shows
+                    # which key the box has. RebootRequired: only a reboot
+                    # does (POST .../ocpp/Reset); until then it stays pending.
                     self.spawn(self._reconnect_for_key(cp, key_hash), name=f"reconnect_for_key:{cp_id}")
             row = await self.require_chargepoint(cp_id)
         if error is not None:
@@ -759,32 +765,38 @@ class Gateway:
     async def settle_pending_auth_keys(self) -> int:
         """End keys still pending after AUTH_KEY_CONFIRM_S. Two cases:
 
-        - The box is connected, so it got in without the new key: it did not
+        - The box connected after the key was given, without it: it did not
           take it. Drop the pending key, keep the old requirement (`unused`).
-        - The box has been refused for AUTH_KEY_CONFIRM_S (counted from the
-          first refusal while the key was pending): it may have stored the key
-          wrongly and be locked out. Drop every key, so it is admitted on its
-          id alone (`released`). Fail open and say so, rather than a dark
-          station.
+          A box still on the connection it had before keeps the key pending
+          (after RebootRequired it uses the key only after a reboot).
+        - The box has been refused for AUTH_KEY_CONFIRM_S, again and again
+          (at least three times, the last within half of that): it may have
+          stored the key wrongly and be locked out. Drop every key, so it is
+          admitted on its id alone (`released`). Fail open and say so,
+          rather than a dark station.
 
-        A box that is simply away (no refusals) keeps its pending key until
-        it is back: it may well hold the key, and dropping the old one would
-        let anyone with its id in."""
+        A box that is simply away keeps its pending key until it is back: it
+        may well hold the key, and dropping the old one would let anyone with
+        its id in. A stray wrong handshake does not change that."""
         now = self.now()
         window = timedelta(seconds=self.settings.auth_key_confirm_s)
         n = 0
         for row in await self.store.stale_pending_auth_keys(now - window):
             cp_id, key_hash = row["id"], row["auth_key_pending_hash"]
             async with self._key_lock(cp_id):
-                if cp_id in self.connections:
+                cp = self.connections.get(cp_id)
+                if cp is not None:
+                    if cp.connected_at <= row["auth_key_pending_at"]:
+                        continue
                     if await self.store.drop_pending_auth_key(cp_id, key_hash, now):
                         n += 1
                         log.warning("%s: connected without its new authorization key -- dropped; "
                                     "the old requirement stays", cp_id)
                         await self.events.emit("auth_key", cp_id, change="unused")
                     continue
-                first = self._key_refused.get(cp_id)
-                if first is None or now - first < window:
+                refused = self._key_refused.get(cp_id)
+                if (refused is None or now - refused[0] < window or now - refused[1] > window / 2
+                        or refused[2] < 3):
                     continue
                 if await self.store.release_auth_keys(cp_id, key_hash, now):
                     n += 1
