@@ -7,7 +7,9 @@ import base64
 import binascii
 import hashlib
 import hmac
+import logging
 import os
+import re
 import secrets
 import string
 
@@ -54,6 +56,20 @@ def redact_config(action: str, args: dict) -> dict:
     if action == "ChangeConfiguration" and isinstance(args, dict) and args.get("key") == "AuthorizationKey":
         return {**args, "value": REDACTED}
     return args
+
+
+_KEY_VALUE = re.compile(r'("key"\s*:\s*"AuthorizationKey"\s*,\s*"value"\s*:\s*")[^"]*(")')
+
+
+class RedactAuthorizationKey(logging.Filter):
+    """For the `ocpp` library's logger, which logs every message it sends
+    and receives at INFO (off in `main`, but not in every setup)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        if "AuthorizationKey" in msg:
+            record.msg, record.args = _KEY_VALUE.sub(rf"\1{REDACTED}\2", msg), None
+        return True
 
 
 def parse_basic_auth(header: str | None) -> tuple[str, str] | None:

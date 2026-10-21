@@ -24,7 +24,7 @@ Scenario file:
         max_stack_level: 32
 
 Optional per box: connectors, auth_key, authorization_key (how the box
-takes a key over OCPP: hex (default, Aura), rejected, ignored), vendor,
+takes a key over OCPP: hex (default, Aura), rejected, ignored, garbled), vendor,
 model, firmware, meter_interval (s, default 5), skip_boot_on_reconnect,
 max_stack_level, reconnect_delay (s, default 3). The simulator has no time acceleration:
 it runs on the wall clock, like the gateway's TTLs and safety net.

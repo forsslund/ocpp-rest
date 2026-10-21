@@ -120,7 +120,9 @@ class SimBoxConfig:
     # ChangeConfiguration(AuthorizationKey): "hex" = Aura (fw 155): a hex
     # value is Accepted, its decoded bytes become the password, the socket is
     # closed and the box reconnects with it; anything else Rejected.
-    # "rejected" = never; "ignored" = Accepted, and nothing changes.
+    # "rejected" = never; "ignored" = Accepted, and nothing changes;
+    # "garbled" = Accepted, then it reconnects with a wrong password (a box
+    # that stores the key wrongly: locked out until the gateway gives up).
     authorization_key: str = "hex"
     skip_boot_on_reconnect: bool = False
     resume_tx: int | None = None
@@ -403,9 +405,9 @@ class SimBox(BaseChargePoint):
             password = bytes.fromhex(value).decode("utf-8")
         except ValueError:
             password = None
-        if mode != "hex" or not password:
+        if mode not in ("hex", "garbled") or not password:
             return call_result.ChangeConfiguration(status="Rejected")
-        self.cfg.auth_key = password
+        self.cfg.auth_key = password if mode == "hex" else password[::-1] + "?"
 
         async def reconnect():
             await asyncio.sleep(0.05)          # the .conf goes first

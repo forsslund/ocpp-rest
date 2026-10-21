@@ -56,26 +56,37 @@ class Store:
              "hash": None if auth_key_hash is _UNSET else auth_key_hash,
              "set_hash": auth_key_hash is not _UNSET})
 
-    async def set_pending_auth_key(self, cp_id: str, key_hash: str | None, now: datetime | None) -> None:
-        await self.db.execute(
+    # Pending keys. Every write names the pending hash it acts on, so a
+    # write meant for one key never touches another; True = a row changed.
+
+    async def set_pending_auth_key(self, cp_id: str, key_hash: str, now: datetime) -> bool:
+        """Only when no other key is pending."""
+        return await self.db.execute(
             "UPDATE chargepoints SET auth_key_pending_hash = ?, auth_key_pending_at = ?, updated_at = ? "
-            "WHERE id = ?", (key_hash, now if key_hash else None, now, cp_id))
+            "WHERE id = ? AND auth_key_pending_hash IS NULL", (key_hash, now, now, cp_id)) > 0
 
-    async def activate_pending_auth_key(self, cp_id: str, now: datetime) -> None:
-        await self.db.execute(
+    async def drop_pending_auth_key(self, cp_id: str, key_hash: str, now: datetime) -> bool:
+        return await self.db.execute(
+            "UPDATE chargepoints SET auth_key_pending_hash = NULL, auth_key_pending_at = NULL, updated_at = ? "
+            "WHERE id = ? AND auth_key_pending_hash = ?", (now, cp_id, key_hash)) > 0
+
+    async def activate_pending_auth_key(self, cp_id: str, key_hash: str, now: datetime) -> bool:
+        return await self.db.execute(
             "UPDATE chargepoints SET auth_key_hash = auth_key_pending_hash, auth_key_pending_hash = NULL, "
-            "auth_key_pending_at = NULL, updated_at = ? WHERE id = ? AND auth_key_pending_hash IS NOT NULL",
-            (now, cp_id))
+            "auth_key_pending_at = NULL, updated_at = ? WHERE id = ? AND auth_key_pending_hash = ?",
+            (now, cp_id, key_hash)) > 0
 
-    async def release_stale_auth_keys(self, older_than: datetime, now: datetime) -> list[str]:
-        """Drop every key of boxes whose pending key was not used in time;
-        returns their ids."""
-        rows = await self.db.fetch(
+    async def release_auth_keys(self, cp_id: str, key_hash: str, now: datetime) -> bool:
+        """Drop the pending key and the key in force."""
+        return await self.db.execute(
             "UPDATE chargepoints SET auth_key_hash = NULL, auth_key_pending_hash = NULL, "
-            "auth_key_pending_at = NULL, updated_at = ? "
-            "WHERE auth_key_pending_hash IS NOT NULL AND auth_key_pending_at < ? RETURNING id",
-            (now, older_than))
-        return [r["id"] for r in rows]
+            "auth_key_pending_at = NULL, updated_at = ? WHERE id = ? AND auth_key_pending_hash = ?",
+            (now, cp_id, key_hash)) > 0
+
+    async def stale_pending_auth_keys(self, older_than: datetime) -> list[dict]:
+        return await self.db.fetch(
+            "SELECT id, auth_key_pending_hash FROM chargepoints "
+            "WHERE auth_key_pending_hash IS NOT NULL AND auth_key_pending_at < ?", (older_than,))
 
     async def admit_unknown_chargepoint(self, cp_id: str, remote_address, now: datetime) -> dict:
         """Open admission: the row an unknown box gets when it first connects."""

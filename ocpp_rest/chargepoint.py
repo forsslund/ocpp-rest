@@ -21,10 +21,12 @@ from ocpp.v16 import ChargePoint as BaseChargePoint
 from ocpp.v16 import call, call_result
 from ocpp.v16.enums import Action
 
+from .auth import RedactAuthorizationKey
 from .util import parse_ts
 from .verify import parse_meter_values
 
 log = logging.getLogger("ocpp-rest.ocpp")
+logging.getLogger("ocpp").addFilter(RedactAuthorizationKey())
 
 
 def _int_or_none(value):
