@@ -488,6 +488,12 @@ reconnect backoff, so deploy rarely.
   apply to fw 155.
 - **Asked 16 A, the Tesla took 14.9 A on three phases and the Leaf 15.97 A on
   one.** The limit is a ceiling, not a forecast.
+- **Aura (fw 155) has no clock-aligned meter values.** It accepts
+  `ClockAlignedDataInterval=900` but rejects every value of
+  `MeterValuesAlignedData` (`Energy.Active.Import.Register`, `.Interval`,
+  `Current.Import`; `MeterValuesAlignedDataMaxLength` is 1), and sent nothing
+  at the quarter (2026-10-21, car plugged in, no transaction). Quarter-hour
+  energy comes from the 30 s samples. The interval is set back to 0.
 
 ## Testing
 
