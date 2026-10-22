@@ -3,8 +3,8 @@ exactly the routes the app registers (the /sim ones marked as sim-only),
 exactly the public paths and event types the code has, its examples match
 its own schemas, and real responses from an in-process gateway match it.
 
-The README's API and event-log sections stay the contract; this keeps the
-machine-readable description of them from drifting away from the code."""
+openapi.yaml is the contract for the REST API and the event log (decided
+2026-10-22); this keeps it from drifting away from the code."""
 from __future__ import annotations
 
 from pathlib import Path

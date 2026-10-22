@@ -4,27 +4,31 @@ info:
   version: 0.3.0
   summary: OCPP 1.6J to REST gateway with an append-only event log.
   description: |
-    Machine-readable description of ocpp-rest's REST API and event log.
+    ocpp-rest's REST API and event log.
 
-    **The README's "REST API" and "Event log" sections are the contract.**
-    This file describes the same contract as the code actually behaves; where
-    the two differ, this file follows the code and the difference is listed in
-    the pull request that added it. `tests/test_openapi.py` fails when a route
-    exists in the app but not here (or the other way round), when an event
-    type or its `data` fields differ from `ocpp_rest/events.py`, or when real
-    responses stop matching the schemas below.
+    **This file is the contract** with LeanCPMS and anyone else, for every
+    route, parameter, field, error and event type (decided 2026-10-22). The
+    README gives an overview and explains the behaviour behind it; where
+    the two seem to differ, this file is right. It describes the code as it
+    behaves, and `tests/test_openapi.py` fails when a route exists in the app
+    but not here (or the other way round), when an event type or its `data`
+    fields differ from `ocpp_rest/events.py`, or when real responses stop
+    matching the schemas below.
 
-    Conventions (README, "REST API"):
+    Conventions:
 
-    - Everything is JSON. Errors from the handlers are `{"error": "..."}`. A
-      CALLERROR from the box is `502` with the box's error text, a box that
-      does not answer within `CALL_TIMEOUT` is `504`, a known but
-      disconnected box is `409`, an unknown id is `404`.
-    - Paths that match no route answer with aiohttp's own plain-text
-      `404: Not Found`, and a known path with the wrong method with
-      `405: Method Not Allowed` (also `text/plain`). Every `GET` also
-      answers `HEAD`.
-    - `{id}` is the OCPP charge point id, `{n}` a connector `1..N`, never 0.
+    - Requests and responses are JSON, with the exceptions below. Errors
+      from the handlers are `{"error": "..."}`. A CALLERROR from the box is
+      `502` with the box's error text, a box that does not answer within
+      `CALL_TIMEOUT` is `504`, a known but disconnected box is `409`, an
+      unknown id is `404`.
+    - Not every response is JSON. Paths that match no route answer with
+      aiohttp's own plain-text `404: Not Found`, and a known path with the
+      wrong method with `405: Method Not Allowed` (also `text/plain`). `GET /`
+      is the HTML status page. Every `GET` also answers `HEAD`.
+    - `{id}` is the OCPP charge point id, `{n}` a connector number, 1 or
+      more (never 0); it is not checked against the box's connectors, except
+      on the `/sim` routes.
     - A request body, where one is read, must be a JSON object or empty; an
       empty body is `{}`. The `Content-Type` header is not checked.
     - Timestamps are ISO 8601 in UTC (`2026-10-21T18:01:30.464502+00:00`),
@@ -923,10 +927,14 @@ paths:
       summary: Read the event log
       description: |
         Events with `seq > since`, ascending by `seq`. Consumers poll
-        `GET /events?since=<cursor>` and are idempotent on `seq`. Advance the
-        cursor to the `seq` of the last event returned: `latest_seq` is the
-        highest `seq` in the whole log, ignores the `chargepoint_id` and
-        `event` filters, and is read after the page.
+        `GET /events?since=<cursor>` and are idempotent on `seq`.
+
+        **Advance the cursor to the `seq` of the last event returned, never
+        to `latest_seq`.** `latest_seq` is the highest `seq` in the whole
+        log: it ignores the `chargepoint_id` and `event` filters, and it is
+        read after the page, so an event written in between can make it
+        newer than the page without that event being in it. Jumping to it
+        would skip events. An empty page leaves the cursor where it is.
       parameters:
         - name: since
           in: query
@@ -1843,7 +1851,7 @@ components:
             $ref: '#/components/schemas/Event'
         latest_seq:
           type: integer
-          description: The highest `seq` in the log (0 when empty), regardless of filters.
+          description: The highest `seq` in the whole log (0 when empty), regardless of filters, read after the page; it can be ahead of the page. Not a cursor; advance to the last returned `seq`.
 
     EventType:
       type: string

@@ -268,3 +268,45 @@ file is kept as `ocpp-rest.env.bak-admission-open`). All twelve rows were
 claimed beforehand, so nothing was cleaned up. An unknown id through the
 public endpoint now gets 404; SBG-6 came back with its key in about three
 minutes. New boxes are commissioned with `cpms admission open --for 15m`.
+
+## 2026-10-22 — `openapi.yaml` is the contract
+
+PR #7 adds `openapi.yaml`, an OpenAPI 3.1 description of the REST API and
+the event log, written from the code: all 31 operations (7 of them
+`/sim`, marked `x-sim-only`), bearer auth with the public paths, every
+request and response shape, and all 19 event types with a `data` schema
+each. `tests/test_openapi.py` holds it to the code: the spec validates, the
+routes match `make_app` in both directions, the sim-only and public paths
+match, the event types and fields match `EVENT_FIELDS`, the examples match
+their schemas, and real responses (and every event they produce) from an
+in-process gateway and its simulated boxes match the spec.
+
+Decided by Jonas the same day: **`openapi.yaml` is the contract** with
+LeanCPMS and anyone else, not the README's tables any more. The README now
+gives an overview of the API and the event log, keeps the explanations the
+spec cannot carry (admission, keys over OCPP, the safety net, the hardware
+notes), and points to the spec for every route, field and event type.
+`CLAUDE.md` says the same: changes to the spec go to Jonas first.
+
+Writing the spec found four places where the README and the code
+disagreed. The code stands in all four, and the README now says so:
+
+- `PUT …/limit`: `phases` is optional and defaults to `DEFAULT_PHASES`.
+- Not every error is JSON: an unmatched path gets aiohttp's plain-text 404
+  (so does every `/sim` path outside sim mode), a wrong method a plain-text
+  405, and `/` is HTML.
+- `auth/rotate` answers 502/504 `{error}` on a CALLERROR or timeout; the
+  key stays pending and the `auth_key {change: "pending"}` event carries
+  `box_status: "error: …"`.
+- `PUT /chargers/{id}` with `auth_key: ""` clears every key, like `null`.
+
+The cursor rule, now stated in both: advance the cursor to the `seq` of the
+last event returned, never to `latest_seq`. `latest_seq` ignores the
+filters and is read after the page, so it can be ahead of it. Also written
+down for the first time: `limit` and `since` are clamped, not rejected;
+`PUT /authorizations/{id_tag}` replaces the whole record; `?claimed=` takes
+`1`/`true`/`yes` for claimed and any other value for unclaimed; `{n}` is
+not checked against the box's connectors.
+
+Open: no route serves the spec (that would mean a deploy); LeanCPMS's
+`reads.py` should be checked against the cursor rule.

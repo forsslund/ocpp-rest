@@ -16,7 +16,9 @@ connectors by number, transactions by id, and reports phase currents in the
 box's own labels. Organizations, sites, fuse groups and phase rotation live in
 LeanCPMS; allocation policy lives in its balancer. The seams were first
 fixed in §4 of `ARCHITECTURE.md` in the lab repository (`ocpplab`); this
-README is now the component's own documentation.
+README is now the component's own documentation, and
+[`openapi.yaml`](openapi.yaml) is the contract for its REST API and event
+log.
 
 Built against what two real ChargeAmps boxes actually do (Aura fw 155, Dawn fw
 1.7.5, see `ocpp-rest-underlag.md` in the lab repository, cited in the code
@@ -136,7 +138,7 @@ curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/plug -d '{"max_amps":
 | `OCPP_NEW_IDS_PER_IP_PER_HOUR` | `10` | open mode: new ids admitted per remote address per hour (sliding window, in memory) |
 | `TRUSTED_PROXIES` | – | comma-separated addresses of reverse proxies (e.g. Apache terminating `wss://`) whose `X-Forwarded-For` gives the box's real address; without it every box behind the proxy shares the proxy's address and its per-address limit, and `superseded` shows the proxy as both addresses. An `X-Forwarded-For` from an address not listed is ignored with a warning (once per address) |
 | `OCPP_ACCEPT_ALL_TAGS` | `false` | dev: every `Authorize`/`StartTransaction` is `Accepted` |
-| `DEFAULT_AMPS` / `DEFAULT_PHASES` | `6` / `3` | limit issued when no desired limit exists |
+| `DEFAULT_AMPS` / `DEFAULT_PHASES` | `6` / `3` | limit issued when no desired limit exists; `DEFAULT_PHASES` also fills in a `PUT …/limit` without `phases` |
 | `DEFAULT_LIMIT_TTL_S` | `300` | TTL of a `PUT …/limit` without `ttl_s` (`ttl_s: 0` = never expires) |
 | `SAFETY_NET` | `on` | `off` ⇒ single-period Relative TxProfiles (v0.1 behaviour) |
 | `SAFETY_WINDOW_S` | `900` | first period of the dead-man schedule |
@@ -156,38 +158,47 @@ curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/plug -d '{"max_amps":
 
 ## REST API
 
-All JSON. Errors are `{"error": "..."}`; a CALLERROR from the box is `502` with
-the box's error text, a box that does not answer is `504`, a known but
-disconnected box is `409`, an unknown id is `404`. `{id}` is the OCPP charge
-point id, `{n}` a connector `1..N` (never 0). Optional headers on every
-request: `X-Caller` (recorded in `command` events) and `Idempotency-Key`
-(accepted and logged, not yet enforced).
+**[`openapi.yaml`](openapi.yaml) (OpenAPI 3.1) is the contract** with
+LeanCPMS and anyone else: every route, parameter, request and response
+field, error and event type is there, with examples. `tests/test_openapi.py`
+holds it to the code (routes both ways, event types and their fields, real
+responses against the schemas), so it cannot quietly drift. Open it in any
+OpenAPI viewer or feed it to a client generator. This section is an
+overview; the sections after it explain the behaviour behind the routes.
 
-| Method | Path | Body / notes |
-|---|---|---|
-| GET | `/health` | `{ok, version, chargers_connected, db_ok, started_at}` — 503 when the database is unreachable |
-| GET | `/admission` | `{default, effective, window, window_max_s}` — `default` is `OCPP_ADMISSION`; `effective` is `open` in open mode or while a window is open, else `closed`; `window` is `null` or `{until, remaining_s}`. See "Admission window" |
-| POST | `/admission/open` | `{for_s}` (required, seconds, `0 < for_s ≤ OCPP_ADMISSION_WINDOW_MAX_S`, else 400) — admit unknown ids as in open mode until then. Opening an open window moves its end (either way). 409 in open mode. → same shape as `GET` |
-| POST | `/admission/close` | close the window now; idempotent (no window, no event). → same shape as `GET`, plus `closed`: `true` if a window was open |
-| GET | `/chargers` | every row of `ocpp.chargepoints` merged with live state (shape in ARCHITECTURE §4.4). `?claimed=false` lists the boxes that connected on their own and nobody has claimed yet |
-| GET | `/chargers/{id}` | one; 404 if unknown. Offline boxes keep `boot`, `remote_address`, `first_seen_at`, `last_seen_at` and the last known `connectors`. Key fields as in `auth/rotate`: `auth_key_status` is `none`, `pending` or `active` |
-| PUT | `/chargers/{id}` | `{name?, allowed?, auth_key?}` — upsert admission **and claim** (`claimed: true`, always). `auth_key` is scrypt-hashed, never returned (`has_auth_key`); `null` clears it and a pending key (always allowed); a key while one is pending is 409. `allowed:false` closes a live connection. Idempotent |
-| POST | `/chargers/{id}/auth/rotate` | give the connected box a new key over OCPP (see *Keys over OCPP*). → `{box_status, has_auth_key, auth_key_status, auth_key_pending_since}`; 409 if not connected or a key is already pending. The key is never returned |
-| DELETE | `/chargers/{id}` | forget the box; a live connection is closed. In `open` mode it is re-admitted unclaimed the next time it connects; in `closed` mode it gets 404 |
-| POST | `/chargers/{id}/connectors/{n}/start` | `{id_tag?, amps?, phases?, ttl_s?}` → `RemoteStartTransaction`. `amps` is stored as the desired limit. `id_tag` defaults to `OCPP-REST` and is auto-accepted for `REMOTE_START_GRACE_S` |
-| POST | `/chargers/{id}/connectors/{n}/stop` | `RemoteStopTransaction` on the active transaction; 409 if none |
-| PUT | `/chargers/{id}/connectors/{n}/limit` | `{amps, phases, ttl_s?, reason?, set_by?}` — `amps` 0 (pause) or 6–32 (float ok), `phases` 1\|3. Applied now if a transaction runs, else at the next start. Idempotent: the same amps/phases as already issued renews the TTL without re-sending the profile (`note` says so) |
-| DELETE | `/chargers/{id}/connectors/{n}/limit` | drop the desired limit → default applies (issued immediately if a transaction runs) |
-| POST | `/chargers/{id}/connectors/{n}/unlock` | `UnlockConnector` (untested on hardware) |
-| POST | `/chargers/{id}/ocpp/{Action}` | raw call, body = kwargs of `ocpp.v16.call.{Action}` in snake_case. The debugging tool from the lab. `ChangeConfiguration` of `AuthorizationKey` is refused (400): it goes through `auth/rotate` |
-| GET | `/transactions/{tx_id}` | record (§4.5); `?chargepoint_id=` disambiguates ids learned from different boxes |
-| GET | `/transactions?active=true` | active transactions; without `active` the 200 most recent (`?chargepoint_id=`, `?limit=`) |
-| PUT | `/authorizations/{id_tag}` | `{expires_at?, chargepoint_ids?, parent_id_tag?, note?}` — `chargepoint_ids` null = valid everywhere |
-| DELETE | `/authorizations/{id_tag}` | revoke |
-| GET | `/authorizations` | list |
-| GET | `/events?since={seq}&limit={n}` | `seq > since`, ascending, default 500, max 5000; `?chargepoint_id=`, `?event=` filters. Response `{events, latest_seq}` |
-| GET | `/events/{seq}` | one event |
-| GET | `/wire?chargepoint_id=&since_ts=&limit=` | raw wire log, both directions, for support: `{wire: [{ts, chargepoint_id, direction, message}]}`, oldest first, read from the files |
+- JSON in and out. Errors from the handlers are `{"error": "..."}`: a
+  CALLERROR from the box is `502` with the box's error text, a box that does
+  not answer is `504`, a known but disconnected box is `409`, an unknown id
+  is `404`. Not every response is JSON, though: a path that matches no route
+  gets aiohttp's plain-text `404: Not Found` (so does every `/sim` path
+  outside sim mode), a wrong method a plain-text `405`, and `/` is the HTML
+  status page.
+- With `OCPP_REST_API_KEY` set, every path except `/health` and `/` needs
+  `Authorization: Bearer <key>`, else `401`.
+- `{id}` is the OCPP charge point id, `{n}` a connector, 1 or more (0 is the
+  box itself and is refused; the number is not checked against the box's
+  connectors). Optional headers on every request: `X-Caller` (recorded in
+  `command` and `admission` events) and `Idempotency-Key` (accepted and
+  logged, not yet enforced).
+
+What is there:
+
+- `/health` and `/`, public.
+- `/admission`: the admission mode and window (see "Admission window").
+- `/chargers`, `/chargers/{id}`: every box with its live state; `PUT` is
+  the claim, `DELETE` forgets the box. `POST /chargers/{id}/auth/rotate`
+  gives a box a key (see "Keys over OCPP").
+- `/chargers/{id}/connectors/{n}/start`, `stop`, `limit`, `unlock`:
+  charging control. A limit is `{amps, phases?, ttl_s?}`: `amps` 0 (pause)
+  or 6–32, `phases` 1 or 3 (default `DEFAULT_PHASES`), `ttl_s` default
+  `DEFAULT_LIMIT_TTL_S` (0 = never expires).
+- `/chargers/{id}/ocpp/{Action}`: any OCPP call, raw, for debugging.
+- `/transactions`, `/transactions/{tx_id}`.
+- `/authorizations`, `/authorizations/{id_tag}`: the tag list (see
+  "Authorization"). A `PUT` replaces the whole record.
+- `/events`, `/events/{seq}`: the event log (see "Event log").
+- `/wire`: the raw wire log, for support.
+- `/sim/…`: the simulated boxes, only in sim mode (see "Sim mode").
 
 ```bash
 curl -H "Authorization: Bearer $OCPP_REST_API_KEY" -X PUT localhost:8080/chargers/SIM-AURA-6 \
@@ -311,9 +322,11 @@ gateway's back locks out a box that has one. One key is pending at a time.
 
 - `Rejected` or `NotSupported`: the pending key is dropped and nothing
   changes (`auth_key {change: "rejected"}`).
-- Anything else (`Accepted`, `RebootRequired`, a timeout, a malformed
-  answer): the box may hold the key, so it stays pending
-  (`change: "pending"`, `box_status` says what the box answered).
+- Anything else (`Accepted`, `RebootRequired`, a CALLERROR, a timeout, a
+  malformed answer): the box may hold the key, so it stays pending
+  (`change: "pending"`, the event's `box_status` says what the box
+  answered). A CALLERROR or timeout still fails the REST call with the
+  usual `502`/`504` `{error}`, and the event says `box_status: "error: …"`.
   Admission accepts it besides the old key (or, with no old key, any
   handshake). Aura closes the socket and reconnects with the key at once;
   a box still on the old connection after `AUTH_KEY_CLOSE_AFTER_S` is
@@ -336,8 +349,8 @@ gateway's back locks out a box that has one. One key is pending at a time.
   A stray wrong handshake does not start the clock; someone who knows the
   id and keeps knocking for ten minutes while the box is away with a key
   pending does — narrow, and the `released` event says it happened.
-- `PUT {auth_key: null}` drops every key, pending or not, at any time: the
-  manual way out.
+- `PUT {auth_key: null}` (or `""`) drops every key, pending or not, at any
+  time: the manual way out.
 
 Known limits (unchanged by design so far; the project lead decides):
 
@@ -365,36 +378,39 @@ path. A `StartTransaction` with a rejected tag is still recorded
 
 ## Event log
 
-`events(seq, ts, chargepoint_id, connector_id, transaction_id, event, data)`,
-append-only, `seq` strictly increasing and gap-free (one writer). Every `data` field listed is always
-present (`null` when unknown).
+The event log is how a consumer follows the boxes: everything the gateway
+sees or does is an event, so LeanCPMS reads `GET /events?since=` instead of
+polling state. Each event is `{seq, ts, chargepoint_id, connector_id,
+transaction_id, event, data}`; the log is append-only, and `seq` is strictly
+increasing, gap-free and never reused (one writer). Every `data` field of a
+type is always present (`null` when unknown). The event types and their
+`data` fields are in `openapi.yaml` (the `Event` schema, one per type; the
+contract test holds them to `ocpp_rest/events.py`). Tolerate fields and
+types you do not know.
 
-| event | data |
-|---|---|
-| `connected` | `{remote_address}` |
-| `boot` | `{vendor, model, firmware, serial, meter_type, capabilities}` — also after the capability read on a reconnect without `BootNotification` |
-| `disconnected` | `{reason}` |
-| `unknown_chargepoint` | `{remote_address, path, admitted, reason}` — a box we had no row for connected, or (closed mode) an unclaimed one. `admitted: true` (`reason` is `null` in open mode, where the row is created unclaimed; `"window"` during an admission window, for a new row or an existing unclaimed one) or `false` with `reason` ∈ `closed` (unknown id, closed mode), `unclaimed` (a row that was never claimed, closed mode without a window), `max_unclaimed, rate_limited, not_allowed, missing_id` |
-| `superseded` | `{old_remote_address, new_remote_address, old_connected_at, old_silence_s, auth_key_status}` — a new connection for this id replaced a live one, which is closed (no `disconnected` follows for it); `connected` follows. `auth_key_status` (`none`, `pending`, `active`) is the box's at that moment; with `active` the new connection presented the key. See "Superseded connections" |
-| `admission` | `{change, until, for_s, caller}` — the admission window, `chargepoint_id` null. `change` ∈ `opened` (also when an open window is moved; `until`, `for_s`, `caller` = `X-Caller`), `closed` (`POST /admission/close` while one was open; `caller`). A window that runs out, or is lost in a restart, emits nothing: `until` says when it ends |
-| `status_change` | `{old_status, new_status, error_code, info, vendor_error_code}` — connector 0 is the box |
-| `authorize` | `{id_tag, result, source: "authorize"\|"start_transaction"}` |
-| `session_start` | `{id_tag, meter_start_wh, started_at, authorized}` |
-| `session_learned` | `{first_seen_meter_wh, first_seen_ts}` — a transaction seen in `MeterValues` without a `StartTransaction` |
-| `session_end` | `{id_tag, meter_start_wh, meter_stop_wh, wh_delivered, started_at, stopped_at, reason, inferred}` — `inferred: true` when closed from a connector going `Available` (or a new transaction on the connector); a definitive `session_end` with `inferred: false` may follow if the box's `StopTransaction` arrives later |
-| `meter_values` | `{ts, energy_wh, power_w, current: {L1,L2,L3}, voltage: {L1,L2,L3}, temperature_c, raw}` — one per `MeterValues` message; `raw` is the `sampledValue` list exactly as received (units, strings and all) |
-| `limit_sent` | `{amps, phases, ttl_s, profile_id, stack_level, box_status, reason, safety_window_s}` — `reason` ∈ `session_start, session_learned, rest, <your reason>, limit_cleared, limit_expired, refresh, divergence_resend` |
-| `limit_verification` | `{old_verdict, verdict, detail, issued_amps, issued_phases, measured}` — on every verdict change (`pending` excluded) |
-| `limit_expired` | `{had_amps, had_phases, set_by, now_amps, now_phases}` |
-| `limit_divergence` | `{issued_amps, issued_phases, measured, verdict, resends}` |
-| `command` | `{action, args, result, caller}` — an `AuthorizationKey` value in `args` is `"<redacted>"`; every REST-initiated OCPP call (start/stop/unlock/raw), and the gateway's own `TriggerMessage` after a limit change (`caller: "ocpp-rest"`, with `connector_id` and `transaction_id`; a rejection or timeout shows in `result` and has no other effect); limits are covered by `limit_sent` |
-| `auth_key` | `{change, box_status}` — `change` ∈ `pending` (the box may hold a new key from `auth/rotate`; `box_status` is its answer), `rejected` (it said `Rejected` or `NotSupported`), `active` (it connected with the new key, which is now required), `unused` (it got in without the new key within `AUTH_KEY_CONFIRM_S`; the old requirement stays), `released` (it was refused that long; no key is required any more), `set`, `cleared` (`PUT auth_key`) |
-| `error` | `{where, message}` — failed handshake auth, failed `GetConfiguration`, connector error codes |
+The types, roughly: connections and admission (`connected`, `boot`,
+`disconnected`, `unknown_chargepoint`, `superseded`, `admission`),
+connectors and sessions (`status_change`, `authorize`, `session_start`,
+`session_learned`, `session_end`, `meter_values`), limits (`limit_sent`,
+`limit_verification`, `limit_expired`, `limit_divergence`), and the rest
+(`command`, `auth_key`, `error`).
 
 Consumers poll `GET /events?since=<cursor>` and are idempotent on `seq`.
-`refresh` `limit_sent` events arrive about every `REFRESH_INTERVAL_S` per active
-session; filter on `reason` if you only want changes. A limit that did not
-change is not sent and produces no `limit_sent`.
+**Advance the cursor to the `seq` of the last event returned, never to
+`latest_seq`.** `latest_seq` is the highest `seq` in the whole log: it
+ignores the `chargepoint_id` and `event` filters, and it is read after the
+page, so an event written in between can make it newer than the page
+without being in it. `limit` (default 500) is clamped to 1..5000 and a
+negative `since` counts as 0.
+
+```bash
+curl -s 'localhost:8080/events?since=0&limit=100' | jq '.events[-1].seq'   # the next cursor
+curl -s 'localhost:8080/events?since=41&event=session_end' | jq '.events[].data'
+```
+
+`refresh` `limit_sent` events arrive about every `REFRESH_INTERVAL_S` per
+active session; filter on `reason` if you only want changes. A limit that
+did not change is not sent and produces no `limit_sent`.
 
 ## Sim mode
 
@@ -432,18 +448,21 @@ The boxes connect on their own and are admitted unclaimed like real ones
 (`GET /chargers?claimed=false`); claim them and push tags as usual. They are
 exempt from `OCPP_NEW_IDS_PER_IP_PER_HOUR`, since they all come from
 127.0.0.1. Use a separate `DATABASE_PATH` for sim mode so simulated boxes
-never mix with real ones. These driver endpoints exist **only in sim mode**
-(404 otherwise) and use the same bearer token:
+never mix with real ones. The driver endpoints under `/sim` exist **only in
+sim mode** (plain 404 otherwise) and use the same bearer token: `GET /sim`
+and `GET /sim/{id}` show each box's simulator state, and per connector
+`plug` (a car arrives; with `id_tag` it is an RFID swipe that starts a
+session, without one start it over REST), `unplug` (the driver leaves) and
+`car` (change what the car takes mid-session, or make it full); per box
+`drop-link` (`silent`, the default, goes mute with TCP open as real 4G loss
+looks; `close` closes the socket) and `restore-link`. Bodies and responses
+are in `openapi.yaml` (tag `sim`).
 
-| Method | Path | Body / notes |
-|---|---|---|
-| GET | `/sim` | `{boxes: [state]}` — each box's simulator state: `cp_id`, `connected`, `link`, `profiles`, `connectors: {"1": {status, tx_id, plugged, car, energy_wh, session_wh, effective, currents}}`, … |
-| GET | `/sim/{id}` | one box's state |
-| POST | `/sim/{id}/connectors/{n}/plug` | `{id_tag?, max_amps?, phases?, full_after_wh?}` — a car is plugged in (status `Preparing`). With `id_tag` it is an RFID swipe: `Authorize` + `StartTransaction`; without, start it with `POST /chargers/{id}/connectors/{n}/start`. The car fields set what the car takes (default 32 A, 3 phases); `full_after_wh` ramps the current down after that many Wh. Returns the connector state |
-| POST | `/sim/{id}/connectors/{n}/unplug` | the driver leaves: `StopTransaction(EVDisconnected)` if a session runs, then `Available` |
-| POST | `/sim/{id}/connectors/{n}/car` | `{max_amps?, phases?, full_after_wh?}` — change the car mid-session (`full_after_wh: 0` = full now, `null` = never) |
-| POST | `/sim/{id}/drop-link` | `{mode?}` — `silent` (default): TCP stays open, the box goes mute, as real 4G loss looks; `close`: the socket closes and the box stays away |
-| POST | `/sim/{id}/restore-link` | the box talks again (reconnects after `close`) |
+```bash
+curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/plug -d '{"id_tag":"LABB","max_amps":16,"phases":1}' | jq
+curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/car -d '{"full_after_wh":0}'
+curl -s -X POST localhost:8080/sim/SIM-AURA-1/drop-link -d '{"mode":"silent"}'
+```
 
 This deviates from the wording of architecture §5 ("no websocket
 involved"): the websocket is there, but internal to the process. It is the
@@ -726,6 +745,12 @@ event paging and the wire log, the SQLite store (types, gap-free sequence
 across a restart), and sim mode (scenario parsing, plug/unplug/car/drop-link
 driving a session end to end).
 
+`tests/test_openapi.py` holds `openapi.yaml` to the code: the spec is valid
+OpenAPI 3.1, it lists exactly the routes the app registers (the `/sim` ones
+marked sim-only), the public paths and the event types with their fields,
+its examples match its schemas, and real responses from an in-process
+gateway and every event they produce match it.
+
 `tests/test_replay.py` feeds recorded traffic from `tests/fixtures/` through
 the message router with a fake connection: the 2026-08-26 wire log (fake boxes
 quoting stale transaction ids after three server restarts) and csms.py state
@@ -807,7 +832,7 @@ ocpp_rest/
   sim.py          --sim: scenario file, in-process simulated boxes
   simbox.py       simulated charge point (importable)
   migrations/     0001_initial.sql (SQLite)
-openapi.yaml      OpenAPI 3.1 description of the REST API and event log (tests/test_openapi.py checks it against the code)
+openapi.yaml      the contract: OpenAPI 3.1 for the REST API and event log (tests/test_openapi.py holds it to the code)
 tools/simbox.py   command-line entry for the simulator
 examples/sim.yaml example scenario
 web/index.html    status page
@@ -827,7 +852,9 @@ only when it changes (defaults `SAFETY_WINDOW_S` 900, `REFRESH_INTERVAL_S`
 new and exist only in sim mode. Added since: 426 for plain HTTP and
 `TRUSTED_PROXIES` (2026-10-19), `TriggerMessage(MeterValues)` after a
 changed limit (2026-10-20), keys over OCPP with `auth/rotate` (2026-10-21),
-the admission window and the `superseded` event (2026-10-21, simulator only).
+the admission window and the `superseded` event (2026-10-21, simulator only),
+and `openapi.yaml` as the contract for the REST API and event log
+(2026-10-22; until then the README's tables were).
 
 Run against hardware since 2026-10-20, on an Aura (fw 155) at a public
 station (`LOGBOOK.md`):

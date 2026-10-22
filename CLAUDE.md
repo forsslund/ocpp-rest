@@ -31,8 +31,9 @@ is meant to be adopted more widely than the CPMS.
   permission.
 - **Simplicity first.** Build the smallest thing that solves today's need;
   leave the rest until someone needs it.
-- **The README's API and event-log sections are the contract** with
-  LeanCPMS and anyone else. Propose changes to them to Jonas and wait.
+- **`openapi.yaml` is the contract** for the REST API and the event log,
+  with LeanCPMS and anyone else; `tests/test_openapi.py` holds it to the
+  code. Propose changes to it to Jonas and wait.
 - **Review.** Before the first release, small changes may go straight to
   `main`; larger changes go as a pull request. After the first release,
   every change is a pull request that Jonas approves.
