@@ -22,8 +22,8 @@ class Settings:
     # One SQLite file (architecture §4.3); created with its directory on start.
     database_path: str = "./ocpp-rest.sqlite3"
 
-    # The boxes reach us over different paths (Auras through the WireGuard
-    # tunnel on 9000, Dawn over 4G and a port forward on 8011) -- hence a list.
+    # Normally one port on localhost behind a TLS proxy (wss://). A list, so a
+    # second plain ws:// port can serve a box on a LAN that cannot do TLS.
     ocpp_host: str = "0.0.0.0"
     ocpp_ports: list[int] = field(default_factory=lambda: [9000])
 

@@ -129,7 +129,7 @@ curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/plug -d '{"max_amps":
 | `DATABASE_PATH` | `./ocpp-rest.sqlite3` | the SQLite file (WAL mode); created and migrated at startup. `DATABASE_URL` from v0.2 is ignored with a warning |
 | `WIRE_LOG_DIR` | `./wire` | raw OCPP traffic, `<dir>/<chargepoint>/<YYYY-MM-DD>.jsonl` (UTC date) |
 | `OCPP_REST_SIM` | – | path to a scenario file; same as `--sim` (see "Sim mode") |
-| `OCPP_HOST` / `OCPP_PORTS` | `0.0.0.0` / `9000` | websocket listeners, comma-separated ports (Auras 9000 via tunnel, Dawn 8011 via 4G in the lab) |
+| `OCPP_HOST` / `OCPP_PORTS` | `0.0.0.0` / `9000` | websocket listeners, comma-separated ports. In production `127.0.0.1` behind a proxy that terminates `wss://` (see `TRUSTED_PROXIES`) |
 | `REST_HOST` / `REST_PORT` | `127.0.0.1` / `8080` | REST API + event log + status page |
 | `OCPP_REST_API_KEY` | – | bearer token required on every REST path except `/health` and `/`. Unset ⇒ no auth, warning at startup |
 | `OCPP_ADMISSION` | `open` | `open`: unknown charge points are admitted unclaimed and observed; `closed`: only claimed boxes are admitted; unknown ids and unclaimed rows get 404, except while an admission window is open (`POST /admission/open`). See "Admission" below. (`OCPP_ACCEPT_UNKNOWN` `true`/`false` is the deprecated alias) |
@@ -778,17 +778,16 @@ assumption; the real boxes have not been driven to 24.
 ## Testing against hardware
 
 Coordinate first — others lab live against the boxes. Then, on the machine
-the boxes can reach (storboxen: Auras via the WireGuard tunnel, Dawn from the
-internet through the port forward):
+the boxes can reach (normally through the reverse proxy's `wss://`):
 
 ```bash
 cd ocpp-rest && uv sync
-DATABASE_PATH=./ocpp-rest.sqlite3 OCPP_PORTS=9000,8011 REST_PORT=8080 \
+DATABASE_PATH=./ocpp-rest.sqlite3 OCPP_PORTS=9000 REST_PORT=8080 \
   OCPP_REST_API_KEY=… SAFETY_NET=off uv run ocpp-rest
 ```
 
-1. Point the box at `ws://10.10.10.1:9000/OCPP16` (Aura web UI, OCPP tab) or
-   `wss://…/OCPP16` behind the proxy. Nothing to type on the server side.
+1. Point the box at `wss://<host>/OCPP16` behind the proxy, or at
+   `ws://<server>:9000/OCPP16` on a LAN. Nothing to type on the server side.
    Then `curl -s 'localhost:8080/chargers?claimed=false' | jq` — the box
    should be there with `remote_address`, `first_seen_at`, `boot` and its
    connectors, or `/events` shows why not (`unknown_chargepoint` with
