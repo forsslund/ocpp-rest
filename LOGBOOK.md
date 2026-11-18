@@ -310,3 +310,19 @@ not checked against the box's connectors.
 
 Open: no route serves the spec (that would mean a deploy); LeanCPMS's
 `reads.py` should be checked against the cursor rule.
+
+## 2026-11-18 — CI: tests on every push, production deploys after them (PR, not merged)
+
+The repository had no CI. `.github/workflows/test.yml` runs `pytest` on
+every push and pull request, with Python 3.14 as on the production server
+(87 passed locally). On `main`, once the tests pass, the job `deploy`
+starts the `deploy-prod` workflow in the operator's private repository
+(fs-power-division) for this commit, which deploys ocpp-rest alone;
+LeanCPMS is not touched. This repository holds only
+`DEPLOY_TRIGGER_TOKEN`, a token that may start workflows there and nothing
+else.
+
+Every deploy of a new commit restarts the gateway, and the boxes are blind
+for minutes. So a push that touches only Markdown files runs neither tests
+nor a deploy; a docs change goes out with the next code change. A newer
+push to a branch cancels the older run, so `main` is deployed in order.

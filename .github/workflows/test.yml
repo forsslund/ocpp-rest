@@ -1,0 +1,53 @@
+# The test suite, on every push and pull request. No hardware and no other
+# services: the tests run against the simulated boxes.
+# On main, once they pass, the job deploy asks the operator's private
+# repository to deploy this commit (see that job).
+name: test
+
+on:
+  push:
+    branches: ["**"]
+    paths-ignore: ["**.md"]   # docs alone: no tests, no deploy (a deploy restarts the gateway)
+  pull_request:
+
+# A newer push to the same branch cancels the older run, so main is
+# deployed in order and only its newest commit.
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.14"   # as on the production server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: Install
+        run: uv sync --frozen
+      - name: Tests
+        run: uv run pytest -q
+
+  # After the tests pass on main: start the deploy workflow in the
+  # operator's private repository (LeanCPMS Cloud: forsslund/fs-power-division,
+  # infra/README.md), which holds the server's key and the secrets. This repo
+  # holds only DEPLOY_TRIGGER_TOKEN, a token that may start workflows there
+  # and nothing else.
+  deploy:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Start deploy-prod in fs-power-division
+        env:
+          GH_TOKEN: ${{ secrets.DEPLOY_TRIGGER_TOKEN }}
+        run: |
+          test -n "$GH_TOKEN" || { echo "::error::secret DEPLOY_TRIGGER_TOKEN is not set"; exit 1; }
+          gh workflow run deploy-prod.yml --repo forsslund/fs-power-division \
+            -f app=ocpp-rest -f ref="$GITHUB_SHA"
