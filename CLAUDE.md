@@ -44,8 +44,9 @@ is meant to be adopted more widely than the CPMS.
 
 ## Conventions
 
-Code, comments, commit messages, docs and `LOGBOOK.md` in English (the
-logbook from 2026-10-20; older entries stay in Swedish).
+Code, comments, commit messages, pull request titles and descriptions,
+docs and `LOGBOOK.md` in English (the logbook from 2026-10-20; older
+entries stay in Swedish; pull requests from 2026-11-18).
 After a substantial day's work, append a dated entry to `LOGBOOK.md`: what
 was done, what was measured, what it means, what is open.
 
