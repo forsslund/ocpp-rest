@@ -49,5 +49,5 @@ jobs:
           GH_TOKEN: ${{ secrets.DEPLOY_TRIGGER_TOKEN }}
         run: |
           test -n "$GH_TOKEN" || { echo "::error::secret DEPLOY_TRIGGER_TOKEN is not set"; exit 1; }
-          gh workflow run deploy-prod.yml --repo forsslund/fs-power-division \
+          gh workflow run deploy-prod.yml --repo forsslund/fs-power-division --ref main \
             -f app=ocpp-rest -f ref="$GITHUB_SHA"
