@@ -18,7 +18,7 @@ LeanCPMS; allocation policy lives in its balancer. The seams were first
 fixed in §4 of `ARCHITECTURE.md` in the lab repository (`ocpplab`); this
 README is now the component's own documentation, and
 [`openapi.yaml`](openapi.yaml) is the contract for its REST API and event
-log.
+log; a running gateway shows it as a readable page at `/docs`.
 
 Built against what two real ChargeAmps boxes actually do (Aura fw 155, Dawn fw
 1.7.5, see `ocpp-rest-underlag.md` in the lab repository, cited in the code
@@ -111,7 +111,8 @@ curl -s -X POST localhost:8080/chargers/SIM-1/connectors/1/stop
 ```
 
 `http://127.0.0.1:8080/` serves a small status page (chargers, currents,
-verdicts, event tail, start/stop/limit buttons) for debugging. Copy
+verdicts, event tail, start/stop/limit buttons) for debugging, and
+`http://127.0.0.1:8080/docs` the API documentation. Copy
 `.env.example` to `.env` for configuration.
 
 To develop a consumer without any box or simulator of your own, run the
@@ -131,7 +132,7 @@ curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/plug -d '{"max_amps":
 | `OCPP_REST_SIM` | – | path to a scenario file; same as `--sim` (see "Sim mode") |
 | `OCPP_HOST` / `OCPP_PORTS` | `0.0.0.0` / `9000` | websocket listeners, comma-separated ports. In production `127.0.0.1` behind a proxy that terminates `wss://` (see `TRUSTED_PROXIES`) |
 | `REST_HOST` / `REST_PORT` | `127.0.0.1` / `8080` | REST API + event log + status page |
-| `OCPP_REST_API_KEY` | – | bearer token required on every REST path except `/health` and `/`. Unset ⇒ no auth, warning at startup |
+| `OCPP_REST_API_KEY` | – | bearer token required on every REST path except `/health`, `/` and the documentation (`/docs`, `/openapi.yaml`). Unset ⇒ no auth, warning at startup |
 | `OCPP_ADMISSION` | `open` | `open`: unknown charge points are admitted unclaimed and observed; `closed`: only claimed boxes are admitted; unknown ids and unclaimed rows get 404, except while an admission window is open (`POST /admission/open`). See "Admission" below. (`OCPP_ACCEPT_UNKNOWN` `true`/`false` is the deprecated alias) |
 | `OCPP_ADMISSION_WINDOW_MAX_S` | `3600` | closed mode: the longest admission window `POST /admission/open` accepts |
 | `OCPP_MAX_UNCLAIMED` | `200` | open mode: total unclaimed rows before further unknown boxes get 429 |
@@ -162,8 +163,9 @@ curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/plug -d '{"max_amps":
 LeanCPMS and anyone else: every route, parameter, request and response
 field, error and event type is there, with examples. `tests/test_openapi.py`
 holds it to the code (routes both ways, event types and their fields, real
-responses against the schemas), so it cannot quietly drift. Open it in any
-OpenAPI viewer or feed it to a client generator. This section is an
+responses against the schemas), so it cannot quietly drift. Read it as a
+page at `/docs` on a running gateway (see "Rendered documentation" below),
+or feed the file to a client generator. This section is an
 overview; the sections after it explain the behaviour behind the routes.
 
 - JSON in and out. Errors from the handlers are `{"error": "..."}`: a
@@ -171,10 +173,11 @@ overview; the sections after it explain the behaviour behind the routes.
   not answer is `504`, a known but disconnected box is `409`, an unknown id
   is `404`. Not every response is JSON, though: a path that matches no route
   gets aiohttp's plain-text `404: Not Found` (so does every `/sim` path
-  outside sim mode), a wrong method a plain-text `405`, and `/` is the HTML
-  status page.
-- With `OCPP_REST_API_KEY` set, every path except `/health` and `/` needs
-  `Authorization: Bearer <key>`, else `401`.
+  outside sim mode), a wrong method a plain-text `405`, `/` is the HTML
+  status page, and the documentation is HTML, YAML and a script.
+- With `OCPP_REST_API_KEY` set, every path except `/health`, `/` and the
+  documentation (`/docs`, `/docs/redoc.standalone.js`, `/openapi.yaml`)
+  needs `Authorization: Bearer <key>`, else `401`.
 - `{id}` is the OCPP charge point id, `{n}` a connector, 1 or more (0 is the
   box itself and is refused; the number is not checked against the box's
   connectors). Optional headers on every request: `X-Caller` (recorded in
@@ -184,6 +187,8 @@ overview; the sections after it explain the behaviour behind the routes.
 What is there:
 
 - `/health` and `/`, public.
+- `/docs` and `/openapi.yaml`, public: the documentation page and the spec
+  itself.
 - `/admission`: the admission mode and window (see "Admission window").
 - `/chargers`, `/chargers/{id}`: every box with its live state; `PUT` is
   the claim, `DELETE` forgets the box. `POST /chargers/{id}/auth/rotate`
@@ -208,6 +213,45 @@ curl -X PUT localhost:8080/authorizations/DRPABCDEFGHIJKLMNOPQ \
 curl -X POST localhost:8080/chargers/SIM-AURA-6/ocpp/ClearChargingProfile -d '{"id":101}'
 curl -X POST localhost:8080/chargers/SIM-AURA-6/ocpp/GetConfiguration -d '{"key":["ChargeProfileMaxStackLevel"]}'
 ```
+
+### Rendered documentation
+
+| Path | What |
+|---|---|
+| `/openapi.yaml` | the contract, the file as it is in the checkout that runs |
+| `/docs` | a page that renders it, with search |
+| `/docs/redoc.standalone.js` | the page's script |
+
+So the page always describes the version that answers. Behind a reverse
+proxy prefix the paths move with it (`/api/docs`, `/api/openapi.yaml`); the
+page uses relative addresses.
+
+- **No key needed.** All three are readable without the bearer key, like
+  `/health` and `/`. They are static files with nothing secret in them:
+  the spec is the published contract. Put them behind your proxy's access
+  rules if you do not want to show which version runs.
+- **Read-only.** The page is rendered by [Redoc](https://github.com/Redocly/redoc)
+  (MIT), which has no console for sending requests, so the page cannot be
+  used to make the gateway do anything. The three routes answer `GET` only.
+- **Nothing from other hosts.** Redoc is a file in this repository
+  (`web/vendor/`, version, checksum and licences in its `README.md`), not a
+  CDN link, so the page works on a station computer without internet and a
+  reader's browser contacts nobody else. The page's Content-Security-Policy
+  enforces it. One visible effect: the small Redocly logo at the bottom of
+  the menu is blocked, and only its text link shows.
+
+**On GitHub, at the public release.** The same page and spec are prepared
+for GitHub Pages in `.github/workflows/pages.yml`. While the repository is
+private that workflow skips its only job, so nothing is published. To
+switch it on once the repository is public:
+
+1. Settings → Pages → Build and deployment → Source: **GitHub Actions**.
+2. Actions → **pages** → Run workflow, on `main`, once.
+
+The documentation is then at `https://forsslund.github.io/ocpp-rest/`, and
+is republished whenever `openapi.yaml` or the page changes on `main`. It
+shows `main`, which can be ahead of a gateway you run; that gateway's own
+`/docs` is the one that matches it.
 
 ### Admission: open, observe, claim
 
@@ -749,7 +793,10 @@ driving a session end to end).
 OpenAPI 3.1, it lists exactly the routes the app registers (the `/sim` ones
 marked sim-only), the public paths and the event types with their fields,
 its examples match its schemas, and real responses from an in-process
-gateway and every event they produce match it.
+gateway and every event they produce match it. `tests/test_docs.py` covers
+the documentation routes: served without a key, `GET` only, the page asks
+for nothing outside the gateway, and the vendored Redoc is the recorded
+file.
 
 `tests/test_replay.py` feeds recorded traffic from `tests/fixtures/` through
 the message router with a fake connection: the 2026-08-26 wire log (fake boxes
@@ -826,7 +873,7 @@ ocpp_rest/
   events.py       event catalogue and emitter
   verify.py       MeterValues parsing and verdicts
   auth.py         scrypt hashing, Basic/Bearer parsing, key generation and redaction
-  rest.py         aiohttp routes (+ /sim in sim mode)
+  rest.py         aiohttp routes (+ /sim in sim mode), /docs and /openapi.yaml
   config.py       Settings from env
   sim.py          --sim: scenario file, in-process simulated boxes
   simbox.py       simulated charge point (importable)
@@ -835,6 +882,9 @@ openapi.yaml      the contract: OpenAPI 3.1 for the REST API and event log (test
 tools/simbox.py   command-line entry for the simulator
 examples/sim.yaml example scenario
 web/index.html    status page
+web/docs.html     the documentation page (/docs, and GitHub Pages at release)
+web/vendor/       Redoc, the renderer behind /docs, vendored (see its README.md)
+.github/workflows/  test.yml (tests, then deploy); pages.yml (docs on GitHub Pages, skipped while private)
 tests/            unit, store, end-to-end, replay (+ fixtures/), sim
 ```
 

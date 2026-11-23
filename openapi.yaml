@@ -25,7 +25,8 @@ info:
     - Not every response is JSON. Paths that match no route answer with
       aiohttp's own plain-text `404: Not Found`, and a known path with the
       wrong method with `405: Method Not Allowed` (also `text/plain`). `GET /`
-      is the HTML status page. Every `GET` also answers `HEAD`.
+      is the HTML status page, and the documentation (tag `docs`) is HTML,
+      YAML and a script. Every `GET` also answers `HEAD`.
     - `{id}` is the OCPP charge point id, `{n}` a connector number, 1 or
       more (never 0); it is not checked against the box's connectors, except
       on the `/sim` routes.
@@ -37,7 +38,8 @@ info:
       and `admission` events, the default `set_by` of a limit) and
       `Idempotency-Key` (accepted and logged, not yet enforced).
     - Authentication: when `OCPP_REST_API_KEY` is set, every path except
-      `/health` and `/` (`PUBLIC_PATHS` in `ocpp_rest/rest.py`) requires
+      `/health`, `/` and the documentation (`/docs`, its script and
+      `/openapi.yaml`; `PUBLIC_PATHS` in `ocpp_rest/rest.py`) requires
       `Authorization: Bearer <OCPP_REST_API_KEY>`, else `401
       {"error": "unauthorized"}`; this check also runs before the 404/405
       of unmatched paths. When the variable is unset there is no
@@ -56,6 +58,8 @@ security:
 tags:
   - name: health
     description: Liveness and the status page. Public (no bearer key).
+  - name: docs
+    description: This document, and a page that renders it. Static files, read-only, public (no bearer key).
   - name: admission
     description: Open/closed admission and the admission window (README, "Admission window").
   - name: chargers
@@ -118,6 +122,62 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Health'
+
+  /openapi.yaml:
+    get:
+      tags: [docs]
+      operationId: getSpec
+      summary: This document
+      description: |
+        The `openapi.yaml` of the version that is running, as the file is in
+        the repository. Public: it holds nothing secret.
+      security: []
+      responses:
+        '200':
+          description: The OpenAPI document.
+          content:
+            application/yaml:
+              schema:
+                type: string
+        '404':
+          $ref: '#/components/responses/RouteNotFound'
+
+  /docs:
+    get:
+      tags: [docs]
+      operationId: docsPage
+      summary: Documentation page
+      description: |
+        An HTML page that renders `/openapi.yaml` in the browser (Redoc). It
+        is for reading only: it has no console that sends requests, and it
+        loads nothing from other hosts. Public.
+      security: []
+      responses:
+        '200':
+          description: The page.
+          content:
+            text/html:
+              schema:
+                type: string
+        '404':
+          $ref: '#/components/responses/RouteNotFound'
+
+  /docs/redoc.standalone.js:
+    get:
+      tags: [docs]
+      operationId: docsScript
+      summary: The documentation page's script
+      description: The renderer `/docs` loads (Redoc, served from the gateway itself, not from a CDN). Public.
+      security: []
+      responses:
+        '200':
+          description: The script.
+          content:
+            text/javascript:
+              schema:
+                type: string
+        '404':
+          $ref: '#/components/responses/RouteNotFound'
 
   /admission:
     get:
@@ -1309,7 +1369,7 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
-      description: The value of `OCPP_REST_API_KEY`. Required on every path except `/health` and `/` when that variable is set; with it unset there is no authentication.
+      description: The value of `OCPP_REST_API_KEY`. Required on every path except `/health`, `/` and the documentation (tag `docs`) when that variable is set; with it unset there is no authentication.
 
   parameters:
     ChargerId:

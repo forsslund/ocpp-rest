@@ -1,0 +1,61 @@
+# The API documentation on GitHub Pages: the same page the gateway serves at
+# /docs (web/docs.html, Redoc vendored in web/vendor/) with openapi.yaml of
+# main next to it. No build step: three files are copied.
+#
+# NOT IN USE YET. The repository is private, and the job below is skipped
+# for as long as it is (the `if:`), so nothing is built or published.
+# At the public release, switch it on (README, "Rendered documentation"):
+#   1. Settings -> Pages -> Build and deployment -> Source: "GitHub Actions".
+#   2. Actions -> pages -> "Run workflow" on main, once.
+# After that it publishes by itself whenever the spec or the page changes
+# on main.
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - openapi.yaml
+      - web/docs.html
+      - web/vendor/**
+      - .github/workflows/pages.yml
+  workflow_dispatch:
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    # Only when the repository is public. A missing value also skips the job.
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write       # publish the site
+      id-token: write    # how deploy-pages proves which workflow it is
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Assemble the site
+        # The layout the page expects: openapi.yaml beside it and its script
+        # in docs/, exactly as the gateway serves them.
+        run: |
+          mkdir -p _site/docs
+          cp web/docs.html _site/index.html
+          cp openapi.yaml _site/openapi.yaml
+          cp web/vendor/redoc.standalone.js web/vendor/redoc.standalone.js.LICENSE.txt web/vendor/redoc.LICENSE _site/docs/
+          touch _site/.nojekyll
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: _site
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

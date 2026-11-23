@@ -326,3 +326,55 @@ Every deploy of a new commit restarts the gateway, and the boxes are blind
 for minutes. So a push that touches only Markdown files runs neither tests
 nor a deploy; a docs change goes out with the next code change. A newer
 push to a branch cancels the older run, so `main` is deployed in order.
+
+## 2026-11-23 — the gateway serves its own documentation (PR, not merged)
+
+`openapi.yaml` has been the contract since 2026-10-22, but nothing showed
+it as a readable page and no route served it (left open that day). Decided
+by Jonas: the gateway serves its own docs, the way LeanCPMS serves
+`/api/v1/docs`, and the same docs go on GitHub when the repository is
+released.
+
+Added: `GET /openapi.yaml` (the file of the running checkout), `GET /docs`
+(`web/docs.html`, which renders it) and `GET /docs/redoc.standalone.js`
+(the page's script). The status page links to `/docs`.
+
+Choices:
+
+- **Redoc 2.5.4** (MIT) renders the page. It handles OpenAPI 3.1, reads
+  well with a long spec (menu, search, the event variants), and it has no
+  console that sends requests, unlike Swagger UI and Scalar, so the page
+  cannot be used to make the gateway do anything. 2.5.4 rather than the
+  3.x line: 3.2.0 was four days old, 2.5.4 ten weeks.
+- **Vendored, not from a CDN**: `web/vendor/redoc.standalone.js`, 1.1 MB,
+  taken from the npm tarball (integrity checked against the registry),
+  SHA-256 recorded and checked by `tests/test_docs.py`. A gateway may run
+  on a station computer with poor or no internet, and a CDN script would
+  be a third party that can change what the page runs and sees who reads
+  it. The cost is one large file in the repository. The page carries a
+  Content-Security-Policy that allows its own origin only; it blocks the
+  one outside request Redoc makes by itself (the Redocly logo).
+- **Public, like `/health` and `/`**: the three paths are in
+  `PUBLIC_PATHS`. They are static, `GET` only, and hold nothing secret.
+- **In the spec**: the test demands every registered route in
+  `openapi.yaml`, and `/` (HTML) is already there, so the three routes
+  are described too, under a new tag `docs`, with `security: []`. This is
+  a change to the contract (three public `GET`s added, nothing else
+  touched) and goes to Jonas with the pull request.
+- **GitHub Pages, prepared and off**: `.github/workflows/pages.yml`
+  copies the page, the spec and the script into a site. Its job runs only
+  when the repository is public, so today it is skipped. At release:
+  set Pages' source to "GitHub Actions" and run the workflow once
+  (README, "Rendered documentation").
+
+Verified: 91 tests pass. A gateway started locally with
+`--sim examples/sim.yaml` and a key set answered 200 on all three paths
+without the key, with the right content types, and 401 on `/chargers`.
+Headless Chrome rendered the page with every outside host unresolvable,
+both from the gateway and from a plain file server laid out like the
+Pages site under `/ocpp-rest/`; the only console message was the blocked
+logo.
+
+Open: the Pages workflow has never run (it cannot while the repository
+is private), so the first run at release is its first test. A deploy of
+this change restarts the gateway, as every code change does.
