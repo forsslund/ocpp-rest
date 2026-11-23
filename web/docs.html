@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- This page is served by the gateway at /docs and, unchanged, published as
+     the project's API documentation on GitHub Pages (.github/workflows/pages.yml).
+     Both URLs below are relative on purpose, so the page works at /docs, behind
+     a reverse proxy prefix (/api/docs) and at the root of a Pages site.
+
+     The policy lets the page load its script and the spec from its own origin
+     and nothing from anywhere else: no CDN, no fonts, no analytics. -->
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; worker-src blob:; child-src blob:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>ocpp-rest API</title>
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; }
+  noscript { display: block; padding: 1rem; }
+</style>
+</head>
+<body>
+<noscript>This page renders <a href="openapi.yaml">openapi.yaml</a> with JavaScript. The file itself is the contract and reads fine as text.</noscript>
+<redoc spec-url="openapi.yaml"
+       hide-download-button="false"
+       expand-responses="200"
+       theme='{"typography":{"fontFamily":"system-ui, sans-serif","headings":{"fontFamily":"system-ui, sans-serif"},"code":{"fontFamily":"ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"}}}'></redoc>
+<script src="docs/redoc.standalone.js"></script>
+</body>
+</html>

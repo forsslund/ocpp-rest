@@ -17,9 +17,13 @@ from .gateway import Gateway, GatewayError
 from .util import json_dumps, parse_ts
 
 log = logging.getLogger("ocpp-rest.rest")
-WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+ROOT_DIR = Path(__file__).resolve().parent.parent
+WEB_DIR = ROOT_DIR / "web"
 
-PUBLIC_PATHS = ("/health", "/")
+# Readable without the bearer key. The docs page, its script and the spec
+# are static files with nothing secret in them (the spec is the published
+# contract), and all of them are GET only.
+PUBLIC_PATHS = ("/health", "/", "/docs", "/docs/redoc.standalone.js", "/openapi.yaml")
 
 
 def respond(data, status: int = 200) -> web.Response:
@@ -105,6 +109,19 @@ def make_app(gw: Gateway, sim=None) -> web.Application:
         if not page.exists():
             raise web.HTTPNotFound()
         return web.FileResponse(page)
+
+    def static(path: Path, content_type: str):
+        """A handler that serves one file from the checkout, so what is
+        served is what this version shipped with."""
+        async def handler(request):
+            if not path.exists():
+                raise web.HTTPNotFound()
+            return web.FileResponse(path, headers={
+                "Content-Type": content_type,
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-cache",        # revalidate: a deploy changes the files
+            })
+        return handler
 
     async def health(request):
         db_ok = await gw.store.db.ping()
@@ -245,6 +262,11 @@ def make_app(gw: Gateway, sim=None) -> web.Application:
     r = app.router
     r.add_get("/", index)
     r.add_get("/health", health)
+    # The contract and a rendering of it (Redoc, vendored: no CDN).
+    r.add_get("/openapi.yaml", static(ROOT_DIR / "openapi.yaml", "application/yaml; charset=utf-8"))
+    r.add_get("/docs", static(WEB_DIR / "docs.html", "text/html; charset=utf-8"))
+    r.add_get("/docs/redoc.standalone.js",
+              static(WEB_DIR / "vendor" / "redoc.standalone.js", "text/javascript; charset=utf-8"))
     r.add_get("/admission", admission)
     r.add_post("/admission/open", admission_open)
     r.add_post("/admission/close", admission_close)
