@@ -1,6 +1,6 @@
 # Working in ocpp-rest
 
-Read `README.md` first, then the latest entries in `LOGBOOK.md`.
+Read `README.md` first, then the latest entries in `LOGBOOK.md`. The logbook has the newest entry last: read the end of the file, not the beginning.
 
 ocpp-rest is the gateway between OCPP 1.6J charge points and REST, with an
 append-only event log. It is a component of LeanCPMS
@@ -49,6 +49,8 @@ docs and `LOGBOOK.md` in English (the logbook from 2026-10-20; older
 entries stay in Swedish; pull requests from 2026-11-18).
 After a substantial day's work, append a dated entry to `LOGBOOK.md`: what
 was done, what was measured, what it means, what is open.
+
+When `LOGBOOK.md` passes about 1,500 lines, or at the turn of the year, move the oldest entries unchanged to `LOGBOOK-<year>.md` and leave a line at the top saying where they went, so the current file can always be read in one go.
 
 The project lead (Jonas) decides direction but does not review code line by
 line, and agents do most of the maintenance. Established choices need no
