@@ -1,6 +1,6 @@
 """The documentation the gateway serves: /docs renders /openapi.yaml with a
-vendored Redoc. The page, its script and the spec are public, read-only, and
-the same files GitHub Pages publishes (.github/workflows/pages.yml)."""
+vendored Swagger UI. The page, its assets and the spec are public, read-only,
+and the same files GitHub Pages publishes (.github/workflows/pages.yml)."""
 from __future__ import annotations
 
 import hashlib
@@ -11,12 +11,18 @@ import aiohttp
 import yaml
 
 from ocpp_rest import __version__
+from ocpp_rest.rest import DOCS_ASSETS
 
 ROOT = Path(__file__).resolve().parent.parent
-PAGE = (ROOT / "web" / "docs.html").read_text(encoding="utf-8")
-SCRIPT = ROOT / "web" / "vendor" / "redoc.standalone.js"
-# web/vendor/README.md says how to update the file and this value.
-SCRIPT_SHA256 = "dcaf76612bc4a3fbcc923a8966dee2f6146a5f32e5ce1b6f02dd60cbbf89500b"
+WEB = ROOT / "web"
+PAGE = (WEB / "docs.html").read_text(encoding="utf-8")
+INITIALIZER = (WEB / "swagger-initializer.js").read_text(encoding="utf-8")
+# web/vendor/README.md says how to update the files and these values.
+VENDORED_SHA256 = {
+    "swagger-ui-bundle.js": "36eeb4d5640b9c036b1d0f854499af1cceebbdb260b790a03a18be5e8488fbf5",
+    "swagger-ui.css": "c3cfe8248c4b0b89673600fb829924eafbac6de4bc4b2b06f5f5243483074d0a",
+}
+ASSET_PATHS = ("/docs/swagger-ui-bundle.js", "/docs/swagger-ui.css", "/docs/swagger-initializer.js")
 
 
 async def fetch(url: str, **kw):
@@ -24,16 +30,34 @@ async def fetch(url: str, **kw):
         return r.status, r.headers, await r.read()
 
 
-def test_vendored_script_is_the_one_recorded():
-    assert hashlib.sha256(SCRIPT.read_bytes()).hexdigest() == SCRIPT_SHA256
+def test_vendored_files_are_the_ones_recorded():
+    for name, sha in VENDORED_SHA256.items():
+        assert hashlib.sha256((WEB / "vendor" / name).read_bytes()).hexdigest() == sha, name
+    # Nothing else is vendored, and the licences are beside the files.
+    assert sorted(p.name for p in (WEB / "vendor").iterdir()) == [
+        "README.md", "swagger-ui-bundle.js", "swagger-ui-bundle.js.LICENSE.txt",
+        "swagger-ui.LICENSE", "swagger-ui.NOTICE", "swagger-ui.css"]
 
 
 def test_page_loads_nothing_from_other_hosts():
-    urls = re.findall(r'(?:src|href|spec-url)="([^"]+)"', PAGE)
-    assert sorted(set(urls)) == ["docs/redoc.standalone.js", "openapi.yaml"]
+    urls = re.findall(r'(?:src|href)="([^"]+)"', PAGE)
     # Relative, so the page also works behind a proxy prefix and on Pages.
-    assert "default-src 'none'" in PAGE and "script-src 'self'" in PAGE
-    assert "<script>" not in PAGE            # no inline script; the policy forbids it anyway
+    # "data:," is the empty icon that keeps browsers from asking for /favicon.ico.
+    assert sorted(set(urls)) == ["data:,", "docs/swagger-initializer.js", "docs/swagger-ui-bundle.js",
+                                 "docs/swagger-ui.css", "openapi.yaml"]
+    assert ('content="default-src \'none\'; script-src \'self\'; style-src \'self\'; connect-src \'self\'; '
+            'img-src \'self\' data:; base-uri \'none\'; form-action \'none\'"') in PAGE
+    # Nothing inline; the policy forbids it anyway.
+    assert "<script>" not in PAGE and "<style" not in PAGE and " style=" not in PAGE
+    # The page's assets are exactly the ones the gateway serves.
+    assert tuple(DOCS_ASSETS) == ASSET_PATHS
+
+
+def test_page_is_read_only_and_asks_no_outside_service():
+    assert 'url: "openapi.yaml"' in INITIALIZER             # relative, as in the page
+    assert "supportedSubmitMethods: []" in INITIALIZER      # no "Try it out" on any method
+    assert "validatorUrl: null" in INITIALIZER              # no badge from validator.swagger.io
+    assert not re.search(r"https?://", INITIALIZER)
 
 
 async def test_docs_are_served(service):
@@ -42,24 +66,34 @@ async def test_docs_are_served(service):
     assert status == 200 and headers["Content-Type"] == "text/html; charset=utf-8"
     assert body.decode() == PAGE
 
-    # The two URLs the page asks for, resolved the way a browser does from /docs.
+    # The URLs the page asks for, resolved the way a browser does from /docs.
     status, headers, body = await fetch(base + "/openapi.yaml")
     assert status == 200 and headers["Content-Type"] == "application/yaml; charset=utf-8"
     assert body == (ROOT / "openapi.yaml").read_bytes()
     assert yaml.safe_load(body)["info"]["version"] == __version__
 
-    status, headers, body = await fetch(base + "/docs/redoc.standalone.js")
+    status, headers, body = await fetch(base + "/docs/swagger-ui-bundle.js")
     assert status == 200 and headers["Content-Type"] == "text/javascript; charset=utf-8"
-    assert hashlib.sha256(body).hexdigest() == SCRIPT_SHA256
+    assert hashlib.sha256(body).hexdigest() == VENDORED_SHA256["swagger-ui-bundle.js"]
+
+    status, headers, body = await fetch(base + "/docs/swagger-ui.css")
+    assert status == 200 and headers["Content-Type"] == "text/css; charset=utf-8"
+    assert hashlib.sha256(body).hexdigest() == VENDORED_SHA256["swagger-ui.css"]
+
+    status, headers, body = await fetch(base + "/docs/swagger-initializer.js")
+    assert status == 200 and headers["Content-Type"] == "text/javascript; charset=utf-8"
+    assert body.decode() == INITIALIZER
+    assert headers["X-Content-Type-Options"] == "nosniff" and headers["Cache-Control"] == "no-cache"
 
 
 async def test_docs_need_no_key_and_only_answer_get(service_factory):
     svc = await service_factory(api_key="secret-for-tests")
-    for path in ("/docs", "/openapi.yaml", "/docs/redoc.standalone.js"):
+    for path in ("/docs", "/openapi.yaml", *ASSET_PATHS):
         assert (await fetch(svc.rest_url + path))[0] == 200, path
         async with aiohttp.ClientSession() as s, s.post(svc.rest_url + path) as r:
             assert r.status == 405, path
     # Nothing else under /docs is public or served.
     assert (await fetch(svc.rest_url + "/docs/"))[0] == 401
     assert (await fetch(svc.rest_url + "/docs/../.env"))[0] == 401
+    assert (await fetch(svc.rest_url + "/docs/redoc.standalone.js"))[0] == 401
     assert (await fetch(svc.rest_url + "/chargers"))[0] == 401

@@ -378,3 +378,76 @@ logo.
 Open: the Pages workflow has never run (it cannot while the repository
 is private), so the first run at release is its first test. A deploy of
 this change restarts the gateway, as every code change does.
+
+## 2026-11-24 — the documentation page is Swagger UI, not Redoc (PR, not merged)
+
+Decided by Jonas: `/docs` is rendered with Swagger UI instead of Redoc,
+the same renderer as LeanCPMS's `/docs` and the one most readers know.
+Everything else about the page from 2026-11-23 is kept: vendored, served
+by the gateway, public, `GET` only, nothing from other hosts, one HTML
+file for the gateway and GitHub Pages.
+
+Changed:
+
+- **Vendored**: `swagger-ui-dist` 5.34.1 (Apache-2.0, published
+  2026-10-30; the newest, 5.36.0, was one day old), from the npm tarball
+  with the integrity checked against the registry. Two files,
+  `swagger-ui-bundle.js` (1.69 MB) and `swagger-ui.css` (0.19 MB), plus
+  the licence files: 1.9 MB in all, where Redoc was 1.1 MB. The standalone
+  preset (top bar) and the favicon are left out. Both SHA-256 values are
+  in `web/vendor/README.md` and checked by `tests/test_docs.py`.
+- **Routes**: `/docs/redoc.standalone.js` is gone. New:
+  `/docs/swagger-ui-bundle.js`, `/docs/swagger-ui.css` and
+  `/docs/swagger-initializer.js` (`DOCS_ASSETS` in `rest.py`, all in
+  `PUBLIC_PATHS`). The initializer is a short script of our own
+  (`web/swagger-initializer.js`): a file because the page allows no inline
+  script.
+- **Settings**: spec by relative URL, operations listed and collapsed,
+  deep links (`/docs#/connectors/setLimit`), the Schemas section
+  collapsed, a filter box, no request to validator.swagger.io.
+- **Read-only**: `supportedSubmitMethods: []`, so there is no "Try it
+  out" on any operation, and a line at the bottom of the page says so. On
+  GitHub Pages there is no gateway to call; on a gateway the key controls
+  real charge boxes. The Authorize button was left in: its dialog is
+  where Swagger UI shows the description of the key, and a key typed
+  there is sent nowhere.
+- **Content-Security-Policy** (a `<meta>` in the page, as before, so it
+  also holds on Pages): `default-src 'none'; script-src 'self'; style-src
+  'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none';
+  form-action 'none'`. Tighter than with Redoc: `style-src` was
+  `'unsafe-inline'` and is now `'self'` (Swagger UI ships a stylesheet
+  and sets styles through the DOM, which the policy does not restrict),
+  and `worker-src blob:; child-src blob:` are gone (no worker). `data:`
+  images are needed: the arrows and icons inside `swagger-ui.css`, and an
+  empty `data:,` icon that keeps the browser from asking for
+  `/favicon.ico`. The response headers are unchanged
+  (`X-Content-Type-Options: nosniff`, `Cache-Control: no-cache`).
+- **`openapi.yaml`** (commissioned by Jonas): under tag `docs`, the one
+  script route is replaced by the three asset routes and the description
+  of `/docs` names Swagger UI. Outside those routes, two phrases in the
+  introduction that describe them follow ("its script" is "its assets";
+  "HTML, YAML and a script" is "HTML, YAML, scripts and a stylesheet").
+  Nothing else is touched.
+- **Pages workflow**: copies the new files and also triggers on
+  `web/swagger-initializer.js`. Still skipped unless the repository is
+  public.
+- **README**: an "API documentation" pointer near the top (`/docs` on a
+  running gateway; `https://forsslund.github.io/ocpp-rest/` for `main`,
+  live only once the repository is public).
+
+Verified: 92 tests pass (one new: the page is read-only and names no
+outside host). A gateway started locally with `--sim examples/sim.yaml`
+and a key set answered 200 without the key on `/docs`, the three assets
+and `/openapi.yaml`, 405 on `POST`, and 401 on `/chargers`, `/docs/` and
+the old Redoc path. Headless Chrome (driven over the DevTools protocol,
+every outside host unresolvable) rendered 36 operations in 11 tags, with
+every operation and the Schemas section then opened, without a console
+message or a policy violation, both from the gateway and from a plain
+file server holding the site exactly as the workflow's "Assemble the
+site" step lays it out, under `/ocpp-rest/`. The same run with `data:`
+taken out of `img-src` reported violations, so the check does see them.
+
+Open: as before, the Pages workflow has never run. With devtools open a
+browser asks for `/docs/swagger-ui.css.map`, which is not served (401
+with a key set, 404 without); nothing else follows from it. A deploy of
+this change restarts the gateway, as every code change does.

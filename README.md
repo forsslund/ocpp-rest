@@ -11,6 +11,14 @@ charge point ──ws://host:9000/OCPP16/<id>──▶ [ocpp-rest] ──http://
                                ocpp-rest.sqlite3    wire/<id>/<date>.jsonl
 ```
 
+**API documentation.** The REST API and the event log are specified in
+[`openapi.yaml`](openapi.yaml). Read it as a page (Swagger UI):
+
+- `/docs` on a running gateway, for the version that runs there;
+- <https://forsslund.github.io/ocpp-rest/>, for the code on `main`. That
+  address is live only once this repository is public; it is private
+  today, so until then use `/docs` or the file.
+
 It is **tenant-unaware and site-unaware**: it knows charge points by OCPP id,
 connectors by number, transactions by id, and reports phase currents in the
 box's own labels. Organizations, sites, fuse groups and phase rotation live in
@@ -174,9 +182,11 @@ overview; the sections after it explain the behaviour behind the routes.
   is `404`. Not every response is JSON, though: a path that matches no route
   gets aiohttp's plain-text `404: Not Found` (so does every `/sim` path
   outside sim mode), a wrong method a plain-text `405`, `/` is the HTML
-  status page, and the documentation is HTML, YAML and a script.
+  status page, and the documentation is HTML, YAML, scripts and a
+  stylesheet.
 - With `OCPP_REST_API_KEY` set, every path except `/health`, `/` and the
-  documentation (`/docs`, `/docs/redoc.standalone.js`, `/openapi.yaml`)
+  documentation (`/docs`, its scripts and stylesheet under `/docs/`,
+  `/openapi.yaml`)
   needs `Authorization: Bearer <key>`, else `401`.
 - `{id}` is the OCPP charge point id, `{n}` a connector, 1 or more (0 is the
   box itself and is refused; the number is not checked against the box's
@@ -219,26 +229,33 @@ curl -X POST localhost:8080/chargers/SIM-AURA-6/ocpp/GetConfiguration -d '{"key"
 | Path | What |
 |---|---|
 | `/openapi.yaml` | the contract, the file as it is in the checkout that runs |
-| `/docs` | a page that renders it, with search |
-| `/docs/redoc.standalone.js` | the page's script |
+| `/docs` | a page that renders it ([Swagger UI](https://github.com/swagger-api/swagger-ui)), with a filter box and a link per operation |
+| `/docs/swagger-ui-bundle.js`, `/docs/swagger-ui.css` | Swagger UI itself |
+| `/docs/swagger-initializer.js` | the page's settings |
 
 So the page always describes the version that answers. Behind a reverse
 proxy prefix the paths move with it (`/api/docs`, `/api/openapi.yaml`); the
 page uses relative addresses.
 
-- **No key needed.** All three are readable without the bearer key, like
+- **No key needed.** All of them are readable without the bearer key, like
   `/health` and `/`. They are static files with nothing secret in them:
   the spec is the published contract. Put them behind your proxy's access
   rules if you do not want to show which version runs.
-- **Read-only.** The page is rendered by [Redoc](https://github.com/Redocly/redoc)
-  (MIT), which has no console for sending requests, so the page cannot be
-  used to make the gateway do anything. The three routes answer `GET` only.
-- **Nothing from other hosts.** Redoc is a file in this repository
-  (`web/vendor/`, version, checksum and licences in its `README.md`), not a
-  CDN link, so the page works on a station computer without internet and a
-  reader's browser contacts nobody else. The page's Content-Security-Policy
-  enforces it. One visible effect: the small Redocly logo at the bottom of
-  the menu is blocked, and only its text link shows.
+- **Read-only.** Swagger UI's "Try it out" is switched off for every
+  method (`supportedSubmitMethods: []` in `web/swagger-initializer.js`), so
+  the page cannot be used to make the gateway do anything, and a note at
+  the bottom of the page says so. The reasons: on GitHub Pages there is no
+  gateway to call, and on a real gateway the key controls real charge
+  boxes. The "Authorize" button is still there, because its dialog is where
+  Swagger UI describes the key; a key typed into it stays in the page's
+  memory and is sent nowhere. The routes answer `GET` only.
+- **Nothing from other hosts.** Swagger UI is two files in this repository
+  (`web/vendor/`, version, checksums and licences in its `README.md`), not
+  a CDN link, so the page works on a station computer without internet and
+  a reader's browser contacts nobody else. The page's
+  Content-Security-Policy enforces it: scripts, the stylesheet and the spec
+  from the page's own origin only, nothing inline, and `data:` images for
+  the icons inside Swagger UI's stylesheet.
 
 **On GitHub, at the public release.** The same page and spec are prepared
 for GitHub Pages in `.github/workflows/pages.yml`. While the repository is
@@ -795,8 +812,8 @@ marked sim-only), the public paths and the event types with their fields,
 its examples match its schemas, and real responses from an in-process
 gateway and every event they produce match it. `tests/test_docs.py` covers
 the documentation routes: served without a key, `GET` only, the page asks
-for nothing outside the gateway, and the vendored Redoc is the recorded
-file.
+for nothing outside the gateway, "Try it out" is off, and the vendored
+Swagger UI is the recorded files.
 
 `tests/test_replay.py` feeds recorded traffic from `tests/fixtures/` through
 the message router with a fake connection: the 2026-08-26 wire log (fake boxes
@@ -883,7 +900,8 @@ tools/simbox.py   command-line entry for the simulator
 examples/sim.yaml example scenario
 web/index.html    status page
 web/docs.html     the documentation page (/docs, and GitHub Pages at release)
-web/vendor/       Redoc, the renderer behind /docs, vendored (see its README.md)
+web/swagger-initializer.js  the page's settings (read-only, relative spec URL)
+web/vendor/       Swagger UI, the renderer behind /docs, vendored (see its README.md)
 .github/workflows/  test.yml (tests, then deploy); pages.yml (docs on GitHub Pages, skipped while private)
 tests/            unit, store, end-to-end, replay (+ fixtures/), sim
 ```
