@@ -5,22 +5,34 @@ or edited in this repository.
 
 | File | What | Version | License | Source |
 |---|---|---|---|---|
-| `redoc.standalone.js` | Redoc, the OpenAPI renderer behind `/docs` | 2.5.4 (published 2026-09-10) | MIT (`redoc.LICENSE`); the libraries bundled inside it are listed in `redoc.standalone.js.LICENSE.txt` (MIT, and DOMPurify under Apache-2.0/MPL-2.0) | `bundles/redoc.standalone.js` in <https://registry.npmjs.org/redoc/-/redoc-2.5.4.tgz> |
+| `swagger-ui-bundle.js` | Swagger UI, the OpenAPI renderer behind `/docs` | 5.34.1 (published 2026-10-30) | Apache-2.0 (`swagger-ui.LICENSE`, `swagger-ui.NOTICE`); the libraries bundled inside it are listed in `swagger-ui-bundle.js.LICENSE.txt` (MIT, BSD-3-Clause, and DOMPurify under Apache-2.0/MPL-2.0) | `swagger-ui-bundle.js` in <https://registry.npmjs.org/swagger-ui-dist/-/swagger-ui-dist-5.34.1.tgz> |
+| `swagger-ui.css` | its stylesheet | same | same | `swagger-ui.css` in the same tarball |
 
-SHA-256 of `redoc.standalone.js`:
-`dcaf76612bc4a3fbcc923a8966dee2f6146a5f32e5ce1b6f02dd60cbbf89500b`
-(`tests/test_docs.py` checks it, so the file cannot change unnoticed).
+SHA-256:
 
-## Updating Redoc
+- `swagger-ui-bundle.js`:
+  `36eeb4d5640b9c036b1d0f854499af1cceebbdb260b790a03a18be5e8488fbf5`
+- `swagger-ui.css`:
+  `c3cfe8248c4b0b89673600fb829924eafbac6de4bc4b2b06f5f5243483074d0a`
+
+(`tests/test_docs.py` checks both, so the files cannot change unnoticed.)
+
+The rest of the package is left out on purpose: the page uses the plain
+layout, so it needs no `swagger-ui-standalone-preset.js`, and it has no
+favicon. The script that starts Swagger UI with this project's settings is
+ours and lives outside this directory: `web/swagger-initializer.js`.
+
+## Updating Swagger UI
 
 ```bash
-curl -sO https://registry.npmjs.org/redoc/-/redoc-<version>.tgz
-tar xzf redoc-<version>.tgz
-cp package/bundles/redoc.standalone.js package/bundles/redoc.standalone.js.LICENSE.txt web/vendor/
-cp package/LICENSE web/vendor/redoc.LICENSE
-sha256sum web/vendor/redoc.standalone.js   # into this file and tests/test_docs.py
+curl -sO https://registry.npmjs.org/swagger-ui-dist/-/swagger-ui-dist-<version>.tgz
+tar xzf swagger-ui-dist-<version>.tgz
+cp package/swagger-ui-bundle.js package/swagger-ui-bundle.js.LICENSE.txt package/swagger-ui.css web/vendor/
+cp package/LICENSE web/vendor/swagger-ui.LICENSE
+cp package/NOTICE web/vendor/swagger-ui.NOTICE
+sha256sum web/vendor/swagger-ui-bundle.js web/vendor/swagger-ui.css   # into this file and tests/test_docs.py
 ```
 
 Prefer a version that has been out for a few weeks, and open `/docs` in a
-browser afterwards: the page's Content-Security-Policy (`web/docs.html`)
-may need to follow what the new version does.
+browser afterwards with the console open: the page's Content-Security-Policy
+(`web/docs.html`) may need to follow what the new version does.

@@ -1,6 +1,6 @@
 # The API documentation on GitHub Pages: the same page the gateway serves at
-# /docs (web/docs.html, Redoc vendored in web/vendor/) with openapi.yaml of
-# main next to it. No build step: three files are copied.
+# /docs (web/docs.html, Swagger UI vendored in web/vendor/) with openapi.yaml
+# of main next to it. No build step: the files are copied.
 #
 # NOT IN USE YET. The repository is private, and the job below is skipped
 # for as long as it is (the `if:`), so nothing is built or published.
@@ -17,6 +17,7 @@ on:
     paths:
       - openapi.yaml
       - web/docs.html
+      - web/swagger-initializer.js
       - web/vendor/**
       - .github/workflows/pages.yml
   workflow_dispatch:
@@ -45,13 +46,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Assemble the site
-        # The layout the page expects: openapi.yaml beside it and its script
-        # in docs/, exactly as the gateway serves them.
+        # The layout the page expects: openapi.yaml beside it and its scripts
+        # and stylesheet in docs/, exactly as the gateway serves them.
         run: |
           mkdir -p _site/docs
           cp web/docs.html _site/index.html
           cp openapi.yaml _site/openapi.yaml
-          cp web/vendor/redoc.standalone.js web/vendor/redoc.standalone.js.LICENSE.txt web/vendor/redoc.LICENSE _site/docs/
+          cp web/swagger-initializer.js _site/docs/
+          cp web/vendor/swagger-ui-bundle.js web/vendor/swagger-ui.css _site/docs/
+          cp web/vendor/swagger-ui-bundle.js.LICENSE.txt web/vendor/swagger-ui.LICENSE web/vendor/swagger-ui.NOTICE _site/docs/
           touch _site/.nojekyll
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

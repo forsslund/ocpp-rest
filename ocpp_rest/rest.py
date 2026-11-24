@@ -20,10 +20,15 @@ log = logging.getLogger("ocpp-rest.rest")
 ROOT_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT_DIR / "web"
 
-# Readable without the bearer key. The docs page, its script and the spec
+# Readable without the bearer key. The docs page, its assets and the spec
 # are static files with nothing secret in them (the spec is the published
 # contract), and all of them are GET only.
-PUBLIC_PATHS = ("/health", "/", "/docs", "/docs/redoc.standalone.js", "/openapi.yaml")
+DOCS_ASSETS = {     # path: (file under web/, content type)
+    "/docs/swagger-ui-bundle.js": ("vendor/swagger-ui-bundle.js", "text/javascript; charset=utf-8"),
+    "/docs/swagger-ui.css": ("vendor/swagger-ui.css", "text/css; charset=utf-8"),
+    "/docs/swagger-initializer.js": ("swagger-initializer.js", "text/javascript; charset=utf-8"),
+}
+PUBLIC_PATHS = ("/health", "/", "/docs", *DOCS_ASSETS, "/openapi.yaml")
 
 
 def respond(data, status: int = 200) -> web.Response:
@@ -262,11 +267,11 @@ def make_app(gw: Gateway, sim=None) -> web.Application:
     r = app.router
     r.add_get("/", index)
     r.add_get("/health", health)
-    # The contract and a rendering of it (Redoc, vendored: no CDN).
+    # The contract and a rendering of it (Swagger UI, vendored: no CDN).
     r.add_get("/openapi.yaml", static(ROOT_DIR / "openapi.yaml", "application/yaml; charset=utf-8"))
     r.add_get("/docs", static(WEB_DIR / "docs.html", "text/html; charset=utf-8"))
-    r.add_get("/docs/redoc.standalone.js",
-              static(WEB_DIR / "vendor" / "redoc.standalone.js", "text/javascript; charset=utf-8"))
+    for path, (file, content_type) in DOCS_ASSETS.items():
+        r.add_get(path, static(WEB_DIR / file, content_type))
     r.add_get("/admission", admission)
     r.add_post("/admission/open", admission_open)
     r.add_post("/admission/close", admission_close)

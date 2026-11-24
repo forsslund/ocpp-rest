@@ -26,7 +26,7 @@ info:
       aiohttp's own plain-text `404: Not Found`, and a known path with the
       wrong method with `405: Method Not Allowed` (also `text/plain`). `GET /`
       is the HTML status page, and the documentation (tag `docs`) is HTML,
-      YAML and a script. Every `GET` also answers `HEAD`.
+      YAML, scripts and a stylesheet. Every `GET` also answers `HEAD`.
     - `{id}` is the OCPP charge point id, `{n}` a connector number, 1 or
       more (never 0); it is not checked against the box's connectors, except
       on the `/sim` routes.
@@ -38,7 +38,7 @@ info:
       and `admission` events, the default `set_by` of a limit) and
       `Idempotency-Key` (accepted and logged, not yet enforced).
     - Authentication: when `OCPP_REST_API_KEY` is set, every path except
-      `/health`, `/` and the documentation (`/docs`, its script and
+      `/health`, `/` and the documentation (`/docs`, its assets and
       `/openapi.yaml`; `PUBLIC_PATHS` in `ocpp_rest/rest.py`) requires
       `Authorization: Bearer <OCPP_REST_API_KEY>`, else `401
       {"error": "unauthorized"}`; this check also runs before the 404/405
@@ -148,9 +148,10 @@ paths:
       operationId: docsPage
       summary: Documentation page
       description: |
-        An HTML page that renders `/openapi.yaml` in the browser (Redoc). It
-        is for reading only: it has no console that sends requests, and it
-        loads nothing from other hosts. Public.
+        An HTML page that renders `/openapi.yaml` in the browser (Swagger
+        UI). It is for reading only: "Try it out" is switched off, so the
+        page sends no requests to the API, and it loads nothing from other
+        hosts. Public.
       security: []
       responses:
         '200':
@@ -162,12 +163,46 @@ paths:
         '404':
           $ref: '#/components/responses/RouteNotFound'
 
-  /docs/redoc.standalone.js:
+  /docs/swagger-ui-bundle.js:
     get:
       tags: [docs]
       operationId: docsScript
-      summary: The documentation page's script
-      description: The renderer `/docs` loads (Redoc, served from the gateway itself, not from a CDN). Public.
+      summary: The documentation page's renderer
+      description: The renderer `/docs` loads (Swagger UI, served from the gateway itself, not from a CDN). Public.
+      security: []
+      responses:
+        '200':
+          description: The script.
+          content:
+            text/javascript:
+              schema:
+                type: string
+        '404':
+          $ref: '#/components/responses/RouteNotFound'
+
+  /docs/swagger-ui.css:
+    get:
+      tags: [docs]
+      operationId: docsStylesheet
+      summary: The documentation page's stylesheet
+      description: Swagger UI's stylesheet, served from the gateway itself. Public.
+      security: []
+      responses:
+        '200':
+          description: The stylesheet.
+          content:
+            text/css:
+              schema:
+                type: string
+        '404':
+          $ref: '#/components/responses/RouteNotFound'
+
+  /docs/swagger-initializer.js:
+    get:
+      tags: [docs]
+      operationId: docsInitializer
+      summary: The documentation page's settings
+      description: The short script that starts the renderer on `/docs` with its settings (read-only, no outside requests). Public.
       security: []
       responses:
         '200':
