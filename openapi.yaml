@@ -513,8 +513,9 @@ paths:
         Generates a key (20 ASCII letters and digits), stores its hash as
         pending and sends `ChangeConfiguration(AuthorizationKey, hex(key))`.
         The key is never returned. See README, "Keys over OCPP", and the
-        `auth_key` event. If the call to the box fails (CALLERROR or timeout)
-        the response is that `502`/`504` error; the key then stays pending and
+        `auth_key` event. If the call to the box fails (CALLERROR, timeout, or
+        the connection closing during the call) the response is that
+        `502`/`504`/`409` error; the key then stays pending and
         the `auth_key {change: "pending"}` event carries
         `box_status: "error: ..."`.
       responses:
@@ -534,7 +535,7 @@ paths:
         '404':
           $ref: '#/components/responses/UnknownChargePoint'
         '409':
-          description: Not connected, or a key is already pending.
+          description: Not connected, a key is already pending, or the connection closed during the call (the new key then stays pending).
           content:
             application/json:
               schema:
