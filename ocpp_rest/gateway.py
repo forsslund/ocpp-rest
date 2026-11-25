@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -322,15 +323,25 @@ class Gateway:
 
         A call whose connection closes or is superseded fails at once (409):
         its answer cannot come any more, and until it gave up it would keep
-        the lock from the box's next connection for up to CALL_TIMEOUT."""
+        the lock from the box's next connection for up to CALL_TIMEOUT.
+
+        Unless the answer is already read: a box that answers and closes at
+        once (Aura after a key rotation, any box after Reset) has answered.
+        The library checks an answer in a thread, so the connection can be
+        gone before the call has returned."""
         lock = self._call_locks.setdefault(cp.id, asyncio.Lock())
         async with lock:
             if self.connections.get(cp.id) is not cp:
                 raise GatewayError(f"{cp.id}: connection is gone", 409)
-            request = asyncio.ensure_future(cp.call(payload, suppress=False))
+            unique_id = str(uuid.uuid4())
+            request = asyncio.ensure_future(cp.call(payload, suppress=False, unique_id=unique_id))
             gone = asyncio.ensure_future(cp.gone.wait())
             try:
                 await asyncio.wait({request, gone}, return_when=asyncio.FIRST_COMPLETED)
+                if not request.done() and cp.answer_read == unique_id:
+                    # Not a wait for the box: the answer is here, and what is
+                    # left is the library's check of it.
+                    await asyncio.wait({request})
                 answered = request.done()
             finally:
                 request.cancel()

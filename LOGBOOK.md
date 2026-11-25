@@ -766,3 +766,92 @@ runs clean (98 tests; 12 of them four at a time). Two more batches of four
 ran while the machine's load average was 100-230 from something else: one
 had 2-5 failures per run and the other was stopped at its time limit; the
 failing tests were not recorded, so they say nothing either way.
+
+## 2026-11-25 — an answer sent just before the box closes counts (issue #11, PR, not merged)
+
+The gateway defect left open in the entry above, fixed. A box that answers
+a call and closes at once (Aura after a key rotation, any box after
+`Reset`) could have its answer discarded: the call was reported as `409 ...
+connection closed or superseded with <Action> unanswered` although the box
+had accepted it.
+
+**The undetermined question, settled: yes.** The second cause also happens
+with no box message in between, when the answer and the close are read
+from the socket together. Measured on `main` with a hand-driven box that
+answers `ChangeConfiguration` and closes, nothing else on the connection:
+no pause between answer and close, 5 and 9 failures of 30 in two rounds
+within one process, and every first call of an action in a process (the
+library loads the schema then); with a pause of 0.2, 1, 3, 10 or 50 ms,
+0 of 30 each, and 0 of 6 each as the first call of a fresh process. So on
+an idle machine the window is well under a millisecond; how wide it gets
+under load was not measured. The earlier experiment hung on its own
+injected close, not on the gateway.
+
+**Changed, two small things.**
+
+1. *The read loop no longer ends on a reply that could not be sent*
+   (`ChargePoint.route_message`). When the box closes while the gateway is
+   handling one of its messages, the reply fails; the loop now goes on
+   reading what the socket had already delivered, and ends when there is
+   nothing left. Of that, only answers to the gateway's calls are used.
+   Further messages *from* the box are written to the wire log and not
+   handled, as before (they were never read then): the gateway cannot
+   answer them, and a `StartTransaction` handled that way would open a
+   transaction the box never hears the id of. The box re-sends what it
+   needs answered.
+2. *An answer that has been read wins over "gone"* (`Gateway.call`). The
+   gateway gives each call its unique id; `route_message` notes the id of
+   every answer as it is read. When "gone" comes first and the call's own
+   answer is noted, the call waits for the library to finish checking it
+   (a schema validation in a thread, no wait for the box) and returns it.
+   There is no grace period: the rule is "is the answer here", not "might
+   it still come", so a call with no answer fails as promptly as before.
+
+`Reset` and every other call take the same path (`Gateway.call`); nothing
+is specific to the rotation.
+
+**Verified by running.** `tests/test_answer_then_close.py`: a hand-driven
+box (a plain websocket client) takes one call, answers and closes in the
+same instant, for the rotation, `Reset` and `GetConfiguration`, each with
+the gateway in the middle of the box's Heartbeat ("busy") and with nothing
+in between ("idle"). On `main` all six fail with the 409. With only change
+1 all six still fail; with only change 2 the three "busy" ones fail; with
+both, all pass. A seventh test holds the choice in change 1: a
+`StartTransaction` behind the failed reply opens no session.
+`test_real_responses_match_the_spec` with the gateway 0.1 s late in
+answering MeterValues: 25 failures of 40 on `main` today (15 of 40 in the
+entry above), 0 of 40 with the fix. `tests/test_call_on_close.py` is
+unchanged and passes with its 3 s bounds; it and the new file alone, 30 of
+30. The whole suite, 105 tests: 14 clean runs (2 in sequence, 12 four at a
+time), load average below 1.1 throughout. Eight more runs also passed but
+overlapped another experiment in the same working tree and are not
+counted.
+
+**What a consumer can notice.** In this situation `POST .../auth/rotate`,
+`POST .../ocpp/Reset` and the other commands answer `200` with the box's
+answer where they answered `409`; the `command` event carries the result
+instead of `{error, status: 409}`, and `auth_key {change: "pending"}` has
+`box_status: "Accepted"` instead of `error: ...`. A limit whose
+`SetChargingProfile` was answered just before a close is recorded with the
+box's status instead of `error: ...` (read from the code, not run).
+`openapi.yaml` is not touched; its texts for these 409s still hold for a
+call that really was unanswered.
+
+**Seen on the way, not changed, the same on `main`.** A box that sends a
+websocket close frame and then leaves the TCP connection open, with a call
+unanswered: the call got `504` after `CALL_TIMEOUT` (30 s in the run) when
+the gateway was idle, and `409` after 10 s (the websocket close timeout)
+when it was handling one of the box's messages. Identical before and after
+this change. The connection is not known to be gone until the socket
+reports it; a new connection from the box supersedes it and fails the call
+at once, as #14 made it.
+
+**Not verified.** Nothing on hardware: that an Aura's answer and close
+arrive this close together is from the lab notes and the simulated box,
+not measured here. More than 16 messages buffered behind the failed reply
+(where the websocket library pauses reading) was not tried.
+
+**Issue #11.** This removes the last cause that was shown. Left from the
+entry above, none of them seen to fail: `test_safety_net_fallback_when_not_refreshed`
+(a PUT in the last milliseconds of a second), and the `timeout=` waits
+around reconnect and unresponsiveness that were listed, not examined.
