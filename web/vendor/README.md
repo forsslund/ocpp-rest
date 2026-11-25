@@ -5,15 +5,15 @@ or edited in this repository.
 
 | File | What | Version | License | Source |
 |---|---|---|---|---|
-| `swagger-ui-bundle.js` | Swagger UI, the OpenAPI renderer behind `/docs` | 5.34.1 (published 2026-10-30) | Apache-2.0 (`swagger-ui.LICENSE`, `swagger-ui.NOTICE`); the libraries bundled inside it are listed in `swagger-ui-bundle.js.LICENSE.txt` (MIT, BSD-3-Clause, and DOMPurify under Apache-2.0/MPL-2.0) | `swagger-ui-bundle.js` in <https://registry.npmjs.org/swagger-ui-dist/-/swagger-ui-dist-5.34.1.tgz> |
+| `swagger-ui-bundle.js` | Swagger UI, the OpenAPI renderer behind `/docs` | 5.36.0 (published 2026-11-23) | Apache-2.0 (`swagger-ui.LICENSE`, `swagger-ui.NOTICE`); the libraries bundled inside it are listed in `swagger-ui-bundle.js.LICENSE.txt` (MIT, BSD-3-Clause, and DOMPurify under Apache-2.0/MPL-2.0) | `swagger-ui-bundle.js` in <https://registry.npmjs.org/swagger-ui-dist/-/swagger-ui-dist-5.36.0.tgz> |
 | `swagger-ui.css` | its stylesheet | same | same | `swagger-ui.css` in the same tarball |
 
 SHA-256:
 
 - `swagger-ui-bundle.js`:
-  `36eeb4d5640b9c036b1d0f854499af1cceebbdb260b790a03a18be5e8488fbf5`
+  `b164c5a22535e40dae08c00271674a67e437ec195098c55fcedf8ffac7ac3c88`
 - `swagger-ui.css`:
-  `c3cfe8248c4b0b89673600fb829924eafbac6de4bc4b2b06f5f5243483074d0a`
+  `7eb9f5a125e4bc9b3f0b71869b66d1a3d7c501f972f53d44ef91c2ae6c5bda5e`
 
 (`tests/test_docs.py` checks both, so the files cannot change unnoticed.)
 

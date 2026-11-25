@@ -242,14 +242,18 @@ page uses relative addresses.
   `/health` and `/`. They are static files with nothing secret in them:
   the spec is the published contract. Put them behind your proxy's access
   rules if you do not want to show which version runs.
-- **Read-only.** Swagger UI's "Try it out" is switched off for every
-  method (`supportedSubmitMethods: []` in `web/swagger-initializer.js`), so
-  the page cannot be used to make the gateway do anything, and a note at
-  the bottom of the page says so. The reasons: on GitHub Pages there is no
-  gateway to call, and on a real gateway the key controls real charge
-  boxes. The "Authorize" button is still there, because its dialog is where
-  Swagger UI describes the key; a key typed into it stays in the page's
-  memory and is sent nowhere. The routes answer `GET` only.
+- **"Try it out" calls this gateway.** On a gateway the page has Swagger
+  UI's "Try it out" on every operation, and requests go to the gateway that
+  served the page (also on another port or behind a proxy prefix). Paste
+  the value of `OCPP_REST_API_KEY` under "Authorize" first; the key stays
+  in the page's memory, is not stored, and is sent nowhere else. With
+  `--sim` this is a safe way to get to know the API. On a gateway with
+  real charge boxes the same buttons control those boxes.
+- **Read-only where there is no gateway.** Published on GitHub Pages the
+  same page has neither "Try it out" nor "Authorize", and a note at the
+  bottom says so. `web/swagger-initializer.js` decides by the address: a
+  gateway serves the page at `/docs`. The documentation routes themselves
+  answer `GET` only.
 - **Nothing from other hosts.** Swagger UI is two files in this repository
   (`web/vendor/`, version, checksums and licences in its `README.md`), not
   a CDN link, so the page works on a station computer without internet and

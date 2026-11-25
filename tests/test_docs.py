@@ -1,5 +1,5 @@
 """The documentation the gateway serves: /docs renders /openapi.yaml with a
-vendored Swagger UI. The page, its assets and the spec are public, read-only,
+vendored Swagger UI. The page, its assets and the spec are public, static,
 and the same files GitHub Pages publishes (.github/workflows/pages.yml)."""
 from __future__ import annotations
 
@@ -19,8 +19,8 @@ PAGE = (WEB / "docs.html").read_text(encoding="utf-8")
 INITIALIZER = (WEB / "swagger-initializer.js").read_text(encoding="utf-8")
 # web/vendor/README.md says how to update the files and these values.
 VENDORED_SHA256 = {
-    "swagger-ui-bundle.js": "36eeb4d5640b9c036b1d0f854499af1cceebbdb260b790a03a18be5e8488fbf5",
-    "swagger-ui.css": "c3cfe8248c4b0b89673600fb829924eafbac6de4bc4b2b06f5f5243483074d0a",
+    "swagger-ui-bundle.js": "b164c5a22535e40dae08c00271674a67e437ec195098c55fcedf8ffac7ac3c88",
+    "swagger-ui.css": "7eb9f5a125e4bc9b3f0b71869b66d1a3d7c501f972f53d44ef91c2ae6c5bda5e",
 }
 ASSET_PATHS = ("/docs/swagger-ui-bundle.js", "/docs/swagger-ui.css", "/docs/swagger-initializer.js")
 
@@ -53,11 +53,17 @@ def test_page_loads_nothing_from_other_hosts():
     assert tuple(DOCS_ASSETS) == ASSET_PATHS
 
 
-def test_page_is_read_only_and_asks_no_outside_service():
+def test_page_calls_only_its_own_gateway_and_is_read_only_elsewhere():
     assert 'url: "openapi.yaml"' in INITIALIZER             # relative, as in the page
-    assert "supportedSubmitMethods: []" in INITIALIZER      # no "Try it out" on any method
+    # A gateway serves the page at /docs: there "Try it out" is on and aimed
+    # at that gateway. Elsewhere (GitHub Pages): no "Try it out", no Authorize.
+    assert r'var onGateway = /\/docs$/.test(window.location.pathname);' in INITIALIZER
+    assert 'supportedSubmitMethods: onGateway ? ["get", "put", "post", "delete", "patch"] : []' in INITIALIZER
+    assert "plugins: [onGateway ? ThisGatewayAsServer : NoAuthorizeButton]" in INITIALIZER
+    assert "persistAuthorization" not in INITIALIZER        # the key is not stored in the browser
     assert "validatorUrl: null" in INITIALIZER              # no badge from validator.swagger.io
     assert not re.search(r"https?://", INITIALIZER)
+    assert 'id="read-only-note" hidden' in PAGE             # the note shows only where it is true
 
 
 async def test_docs_are_served(service):
