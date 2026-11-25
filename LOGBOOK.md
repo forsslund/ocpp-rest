@@ -452,7 +452,7 @@ browser asks for `/docs/swagger-ui.css.map`, which is not served (401
 with a key set, 404 without); nothing else follows from it. A deploy of
 this change restarts the gateway, as every code change does.
 
-## 2026-11-25 — the two timing-dependent e2e tests (issue #11; PR, not merged)
+## 2026-11-25 — the two timing-dependent e2e tests (issue #11)
 
 Two e2e tests failed now and then, on CI twice in a row on 2026-11-24,
 and a failed run on `main` skips the deploy. They have different causes,
@@ -522,3 +522,54 @@ time), no failure. 93 tests.
 - `simbox` with a long `meter_interval` notices a closed connection only
   when the interval ends (30 s in the trigger tests). No test depends on
   it today.
+
+## 2026-11-25 — Swagger UI 5.36.0; "Try it out" on a gateway, read-only on Pages
+
+Two changes to the documentation page, both at Jonas's request.
+
+**Swagger UI 5.36.0.** The vendored `swagger-ui-dist` goes from 5.34.1 to
+5.36.0 (published 2026-11-23). The tarball's SHA-512 matches the integrity
+value in the npm registry. Changed: `swagger-ui-bundle.js` and
+`swagger-ui.css` in `web/vendor/`, and their SHA-256 in
+`web/vendor/README.md` and `tests/test_docs.py`. The licence files are
+identical to the previous ones. The version is two days old, younger than
+`web/vendor/README.md` recommends.
+
+**The page behaves by where it is shown.** Someone who clones the
+repository and runs it at home should be able to use the page, so the
+read-only setting of 2026-11-24 now applies only where there is no gateway:
+
+- On a gateway (the page's address ends in `/docs`): "Try it out" on every
+  method and the Authorize button. A small plugin in
+  `web/swagger-initializer.js` replaces the spec's example server
+  (`127.0.0.1:8080`) with the address the page came from, so requests go to
+  that gateway, also on another port or behind a proxy prefix. The page's
+  policy (`connect-src 'self'`) allows nothing else. The key is not stored
+  (`persistAuthorization` is not set).
+- Elsewhere (GitHub Pages): no "Try it out" and no Authorize button, and
+  the note at the bottom of the page is shown. Swagger UI has no setting
+  that hides Authorize; its maintainers point to a plugin that replaces the
+  button component (swagger-ui issue 3314), which is what
+  `NoAuthorizeButton` does. If a later Swagger UI renames that component
+  the button comes back and nothing else breaks.
+- `openapi.yaml` (commissioned by Jonas): the two descriptions under tag
+  `docs` that said the page is read-only now say that "Try it out" calls
+  the gateway that serves the page. Nothing else is touched.
+- README "Rendered documentation" follows.
+
+On production the page is reachable only on the server's local port, so
+using "Try it out" there takes an ssh tunnel and the production key.
+Jonas accepted that; there is no setting that switches it off.
+
+Verified: 92 tests pass. Headless Chrome over the DevTools protocol,
+against a gateway started with `--sim examples/sim.yaml` and a key: 36
+operations, Authorize present, the server list holds only the gateway's
+own address, `GET /chargers` through "Try it out" answered 401 without
+the key and 200 after authorizing, nothing in localStorage or
+sessionStorage, and no console message besides the expected 401. The same
+page from a plain file server laid out as the Pages workflow does: 36
+operations, no Authorize, no "Try it out", the note visible, no console
+message.
+
+Not verified: a real person clicking through the page in an ordinary
+browser, and the page behind a reverse proxy prefix.
