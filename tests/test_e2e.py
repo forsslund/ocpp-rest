@@ -35,6 +35,11 @@ async def start_and_wait(api: Api, box, cp_id="SIM-A", n=1, **body):
     return c.tx_id
 
 
+async def _at_least(fetch, n: int):
+    found = await fetch()
+    return found if len(found) >= n else None
+
+
 # --- basics -----------------------------------------------------------------
 
 async def test_health(service, api):
@@ -643,20 +648,58 @@ async def test_same_limit_is_not_resent(service, api, simbox):
 
 async def test_refresh_leaves_recent_profiles_alone(service_factory, simbox_factory):
     svc = await service_factory(safety_window_s=3, refresh_interval_s=1)      # check every 0.25 s
+    # What the refresh goes by is `sent_at` of the issued row, taken before
+    # the call. The time of the `limit_sent` event is taken after the box's
+    # answer, so the gap between two events also holds the difference between
+    # two round trips. Record the sends as the gateway does.
+    sends: list[tuple[str, float, datetime]] = []
+    set_issued = svc.store.set_issued
+
+    async def recording(*args, **kw):
+        sends.append((kw["reason"], kw["amps"], kw["sent_at"]))
+        return await set_issued(*args, **kw)
+    svc.store.set_issued = recording
     box = await simbox_factory(svc, cp_id="SIM-Q")
     api = await Api(svc.rest_url).open()
     try:
         await start_and_wait(api, box, cp_id="SIM-Q")
-        await api.put("/chargers/SIM-Q/connectors/1/limit", {"amps": 16, "phases": 3, "ttl_s": 0, "reason": "change"})
-        await asyncio.sleep(2.6)
-        sent = [e for e in await api.events(event="limit_sent", chargepoint_id="SIM-Q")]
-        after = sent[[e["data"]["reason"] for e in sent].index("change"):]
-        assert [e["data"]["reason"] for e in after[1:]] == ["refresh"] * (len(after) - 1)
-        assert len(after) >= 3
-        ts = [datetime.fromisoformat(e["ts"]) for e in after]
-        gaps = [(b - a).total_seconds() for a, b in zip(ts, ts[1:])]
-        # never sooner than REFRESH_INTERVAL_S minus one check, never later than the interval plus one
-        assert all(0.7 <= g <= 1.4 for g in gaps), gaps
+        st, r = await api.put("/chargers/SIM-Q/connectors/1/limit",
+                              {"amps": 16, "phases": 3, "ttl_s": 0, "reason": "change"})
+        assert st == 200 and r["applied"] is True and r["box_status"] == "Accepted"
+
+        def after_change():
+            # From the first send of the new limit. Not picked by its reason:
+            # a send already waiting when the PUT stores the limit carries it.
+            first = next(i for i, s in enumerate(sends) if s[1] == 16)
+            return sends[first:]
+        await wait_for(lambda: len(after_change()) >= 3, msg="two refreshes after the change")
+        after = after_change()
+        assert [s[0] for s in after[1:]] == ["refresh"] * (len(after) - 1)
+        gaps = [(b[2] - a[2]).total_seconds() for a, b in zip(after, after[1:])]
+        # never sooner than REFRESH_INTERVAL_S minus one check (exact: it is
+        # the gateway's own comparison), never later than the interval plus one
+        assert all(0.75 <= g <= 1.4 for g in gaps), gaps
+    finally:
+        await api.close()
+
+
+async def test_refresh_does_not_follow_a_send_in_flight(service_factory, simbox_factory):
+    # A refresh check that comes while a session's first profile is on its
+    # way finds nothing issued yet, so the profile is due. It must not be
+    # sent a second time when the first send is done: every
+    # SetChargingProfile costs an Aura ~6 s of charging.
+    svc = await service_factory(refresh_interval_s=600)       # the loop's own check: every 150 s
+    box = await simbox_factory(svc, cp_id="SIM-Q", concurrent_handlers=True, handler_delay=0.3)
+    api = await Api(svc.rest_url).open()
+    try:
+        st, r = await api.post("/chargers/SIM-Q/connectors/1/start", {"id_tag": "LABB"})
+        assert st == 200, r
+        await wait_event(api, "session_start", chargepoint_id="SIM-Q")
+        assert not await api.events(event="limit_sent")          # the box holds its answer for 0.3 s
+        assert await svc.gw.refresh_profiles() == 1              # due, and waits for the send in flight
+        sent = await api.events(event="limit_sent")
+        assert [e["data"]["reason"] for e in sent] == ["session_start"]
+        assert box.profiles_received == 1
     finally:
         await api.close()
 
@@ -893,9 +936,10 @@ async def test_unchanged_limit_and_refresh_do_not_trigger(service_factory, simbo
         await wait_for(lambda: box.triggers_received == 1, msg="trigger after session_start")
         st, r = await api.put("/chargers/SIM-U/connectors/1/limit", {"amps": 16, "phases": 3, "ttl_s": 0})
         assert "not re-sent" in r["note"]
-        await asyncio.sleep(2.6)                                         # two or more refreshes
-        reasons = [e["data"]["reason"] for e in await api.events(event="limit_sent")]
-        assert reasons.count("refresh") >= 2
+        async def refreshes():
+            return [e for e in await api.events(event="limit_sent") if e["data"]["reason"] == "refresh"]
+        await wait_for(lambda: _at_least(refreshes, 2), msg="two refreshes")
+        await asyncio.sleep(0.4)                                         # twice the trigger delay past the second one
         assert box.triggers_received == 1
         assert len(triggers(await api.events(event="command"))) == 1
     finally:

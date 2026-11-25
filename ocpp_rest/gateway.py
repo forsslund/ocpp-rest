@@ -429,7 +429,7 @@ class Gateway:
         return profile, window
 
     async def apply_limit(self, cp_id: str, connector_id: int, reason: str = "",
-                          force: bool = False) -> dict | None:
+                          force: bool = False, only_if_due: bool = False) -> dict | None:
         """Send a TxProfile for the connector's running transaction with the
         desired limit (or the default). Record what was sent and what the box
         said. Returns the issued row, or None if nothing could be sent.
@@ -440,7 +440,11 @@ class Gateway:
         `unchanged: True`. Every SetChargingProfile costs energy on Aura fw
         155: the session flaps Charging <-> SuspendedEVSE for ~6 s (lab,
         2026-09-02: ~25 % of the energy lost). Only the
-        safety-net refresh and the divergence re-send force a re-send."""
+        safety-net refresh and the divergence re-send force a re-send.
+
+        `only_if_due` is the refresh's: it decided before it had the lock,
+        and a send that was in flight then (a session start, a limit change)
+        may have made the profile fresh meanwhile. Then nothing is sent."""
         lock = self._apply_locks.setdefault(cp_id, asyncio.Lock())
         async with lock:
             cp = self.connections.get(cp_id)
@@ -462,6 +466,8 @@ class Gateway:
             profile, window = self.build_tx_profile(
                 connector_id, tx["id"], amps, phases, st.max_stack_level(), st.max_periods(), now)
             prev = await self.store.get_issued(cp_id, connector_id)
+            if only_if_due and not self._refresh_due(prev, tx, now):
+                return {**prev, "unchanged": True}
             if (not force and prev is not None and prev["box_status"] == "Accepted"
                     and prev["transaction_id"] == tx["id"] and float(prev["amps"]) == amps
                     and int(prev["phases"]) == phases and prev["stack_level"] == profile["stackLevel"]
@@ -601,6 +607,12 @@ class Gateway:
         """How often the refresh loop looks for profiles that are due."""
         return self.settings.refresh_interval_s / 4
 
+    def _refresh_due(self, issued: dict | None, tx: dict, now: datetime) -> bool:
+        due_age = self.settings.refresh_interval_s - self.refresh_tick_s()
+        return not (issued is not None and issued["box_status"] == "Accepted"
+                    and issued["transaction_id"] == tx["id"]
+                    and (now - issued["sent_at"]).total_seconds() < due_age)
+
     async def refresh_profiles(self) -> int:
         """Re-issue active profiles so the box's dead-man window never runs
         out while we are alive (§4.1 guarantee 3). This is the only periodic
@@ -611,19 +623,17 @@ class Gateway:
         are skipped -- they would only time out, and letting their schedule
         fall back is the point."""
         now = self.now()
-        due_age = self.settings.refresh_interval_s - self.refresh_tick_s()
         jobs = []
         for tx in await self.store.active_transactions():
             cp = self.connections.get(tx["chargepoint_id"])
             if cp is None or not tx["connector_id"] or not cp.responsive:
                 continue
             issued = await self.store.get_issued(tx["chargepoint_id"], tx["connector_id"])
-            if (issued is not None and issued["box_status"] == "Accepted"
-                    and issued["transaction_id"] == tx["id"]
-                    and (now - issued["sent_at"]).total_seconds() < due_age):
+            if not self._refresh_due(issued, tx, now):
                 continue
+            # Asked again under the lock: a send in flight now may cover it.
             jobs.append(self.apply_limit(tx["chargepoint_id"], tx["connector_id"], reason="refresh",
-                                         force=True))
+                                         force=True, only_if_due=True))
         if jobs:
             await asyncio.gather(*jobs, return_exceptions=True)
         return len(jobs)
