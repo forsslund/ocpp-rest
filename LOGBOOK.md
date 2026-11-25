@@ -654,6 +654,14 @@ the close and the end of the handler in progress.
   already did so for a box that is not connected; a stop whose connection
   closes mid-call now lands there too, where it was TIMEOUT.
 
+## 2026-11-25 — `openapi.yaml`: a 409 from key rotation can leave a key pending
+
+Follows the change above (a call fails when its connection closes).
+Commissioned by Jonas: the description of `rotateAuthKey` and its `409`
+now say that the connection closing during the call answers 409 and
+leaves the new key pending, so a consumer does not read that 409 as
+"nothing happened". Two sentences; no behaviour changed.
+
 ## 2026-11-25 — the refresh test and the rotation in the spec test (issue #11, PR, not merged)
 
 Three CI runs on `swagger-ui-5.36.0`, before #13 and #14 were in that
