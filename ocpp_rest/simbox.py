@@ -274,6 +274,23 @@ class SimBox(BaseChargePoint):
             return None
         return await super()._send(message)
 
+    async def call(self, payload, **kw):
+        """A call whose answer cannot come any more fails at once. The
+        library alone would wait `response_timeout` on a closed socket, and
+        the box would be gone for that long instead of reconnecting: a
+        connection closed while MeterValues was unanswered kept it away for
+        10 s."""
+        request = asyncio.ensure_future(super().call(payload, **kw))
+        closed = asyncio.ensure_future(self._connection.wait_closed())
+        try:
+            await asyncio.wait({request, closed}, return_when=asyncio.FIRST_COMPLETED)
+            if not request.done():
+                raise ConnectionError(f"connection closed before the answer to {type(payload).__name__}")
+            return request.result()
+        finally:
+            request.cancel()
+            closed.cancel()
+
     # --- server -> box ------------------------------------------------------
 
     @on(Action.remote_start_transaction)

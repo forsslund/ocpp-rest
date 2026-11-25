@@ -452,6 +452,77 @@ browser asks for `/docs/swagger-ui.css.map`, which is not served (401
 with a key set, 404 without); nothing else follows from it. A deploy of
 this change restarts the gateway, as every code change does.
 
+## 2026-11-25 — the two timing-dependent e2e tests (issue #11)
+
+Two e2e tests failed now and then, on CI twice in a row on 2026-11-24,
+and a failed run on `main` skips the deploy. They have different causes,
+and neither is a race in the gateway.
+
+**`test_changed_limit_triggers_fresh_meter_values`: the test asked for
+more than a whole-second timestamp can tell.** The simulated box stamps
+MeterValues in whole seconds, as the real boxes do. `verify()` calls a
+sample that is not later than the limit change one that predates it
+(`pending`). The test used `meter_trigger_delay_s=0.5`, so the triggered
+sample came about 0.6 s after the change and was stamped *before* it
+whenever the change fell in the first 0.4 s of a second.
+
+- Measured on unmodified `main`, the test alone: 11 of 30 runs failed. With
+  the second fraction of the change logged, 12 more runs failed exactly
+  when the `limit_sent` event was stamped below x.45 (6 of 12).
+- With the change held to x.10 of the second: 5 of 5 failed. Held to x.70:
+  5 of 5 passed.
+- In the whole suite on the same machine: 0 of 40 runs failed, because the
+  tests before it leave the change phase-locked to the clock: in six runs
+  of `tests/test_e2e.py` the event was stamped between x.82 and x.01, the
+  change itself just before the second turns. A
+  slightly slower machine puts it just after, which is where CI and the
+  earlier local runs were.
+- Fix: the test uses 1.1 s. Any delay of a second or more puts the
+  sample's whole second after the change; 0.1 s is margin. Production runs
+  20 s, so this did not happen there.
+
+**`test_rotate_auth_key_unused_keeps_the_old_key`: the simulated box hung
+on a call the gateway could no longer answer.** The gateway closes the
+connection 0.5 s after the rotation. If the box has a call unanswered at
+that moment (MeterValues every 0.25 s, two connectors), the `ocpp`
+library waits out `response_timeout` (10 s) on the closed socket before
+`simbox` notices and reconnects; the test waits 5 s.
+
+- Not reproduced as it stands: 0 of 30 alone, 0 of 240 with 24 running in
+  parallel, 0 of 40 in the suite. Locally the last MeterValues is answered
+  34 ms before the close.
+- With MeterValues made slow in the gateway (0.3 s, so that one is always
+  unanswered at the close): 10 of 10 failed, with the message CI gave. With
+  the fix and the same delay: 0 of 10.
+- That CI failed in exactly this way is inferred from the identical
+  message, not seen: the CI output has no log.
+- Fix: `SimBox.call` fails at once when the connection closes. A new test
+  holds it (a server that closes with BootNotification unanswered).
+
+After both: each test 40 runs alone and the suite 36 times (six at a
+time), no failure. 93 tests.
+
+**Found on the way, not changed** (gateway behaviour, for Jonas):
+
+- The gateway has the same wait as the simulator had, and there it costs
+  something. A box that drops with a gateway call unanswered and comes
+  back: the dead call keeps the per-box call lock until `CALL_TIMEOUT`
+  (60 s by default), and every call to the box on its new connection
+  queues behind it. Measured with `call_timeout_s=8`: the box was back
+  after 0.6 s, and the first call on the new connection was answered 7.4 s
+  later. In operation: after such a reconnect, limits, the default
+  profile at session start and RemoteStart can be up to a minute late.
+  The fix would be to fail a pending call when its connection closes.
+- A sample stamped in the same second as the limit change, or earlier,
+  stays `pending` until the next sample. That is the cautious reading and
+  costs one sample interval. It compares the box's clock with the
+  gateway's, so a box whose clock is behind by more than
+  `METER_TRIGGER_DELAY_S` would get nothing from the triggered sample
+  (read from the code, not tested).
+- `simbox` with a long `meter_interval` notices a closed connection only
+  when the interval ends (30 s in the trigger tests). No test depends on
+  it today.
+
 ## 2026-11-25 — Swagger UI 5.36.0; "Try it out" on a gateway, read-only on Pages
 
 Two changes to the documentation page, both at Jonas's request.
