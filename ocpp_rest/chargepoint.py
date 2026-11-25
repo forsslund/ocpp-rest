@@ -12,6 +12,7 @@ Everything that must survive a reconnect lives in the gateway's per-id
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from datetime import timezone
@@ -20,6 +21,7 @@ from ocpp.routing import on
 from ocpp.v16 import ChargePoint as BaseChargePoint
 from ocpp.v16 import call, call_result
 from ocpp.v16.enums import Action
+from websockets.exceptions import ConnectionClosed
 
 from .auth import RedactAuthorizationKey
 from .util import parse_ts
@@ -66,6 +68,16 @@ CAPABILITY_KEYS = (
 )
 
 
+def answer_id(raw_message) -> str | None:
+    """The unique id of a CALLRESULT or CALLERROR: the box's answer to a call
+    of ours. None for a call from the box, and for anything unreadable."""
+    try:
+        message = json.loads(raw_message)
+        return message[1] if message[0] in (3, 4) else None
+    except (ValueError, TypeError, LookupError):
+        return None
+
+
 def ocpp_time(dt) -> str:
     """The boxes send and expect 'YYYY-MM-DDTHH:MM:SSZ'."""
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -84,6 +96,8 @@ class ChargePoint(BaseChargePoint):
         self.booted = False        # BootNotification seen on *this* connection
         self.superseded = False    # a newer connection for the same id took over
         self.gone = asyncio.Event()   # closed or superseded: a pending call to the box fails
+        self.answer_read = None    # unique id of the last answer read from the box
+        self.reply_failed = False  # the box closed while we handled one of its messages
 
     # --- traffic ------------------------------------------------------------
 
@@ -93,7 +107,22 @@ class ChargePoint(BaseChargePoint):
             self.gw.wire.append(self.gw.now(), self.id, "in", raw_message)
         except Exception as e:  # noqa: BLE001 -- the wire log must never stop traffic
             log.error("%s: wire log failed: %s", self.id, e)
-        return await super().route_message(raw_message)
+        answer = answer_id(raw_message)
+        if answer is not None:
+            # Noted here, as it is read: Gateway.call lets it count even if
+            # the connection is gone before the library has checked it.
+            self.answer_read = answer
+        elif self.reply_failed:
+            return      # a message from the box that can no longer be answered
+        try:
+            return await super().route_message(raw_message)
+        except ConnectionClosed:
+            # Our reply had nowhere to go: the box closed while we handled
+            # its message. Do not end the read loop on that. What the box
+            # sent before it closed is still to be read, and the answer to a
+            # call of ours may be in it (Aura answers a key rotation and
+            # closes). The loop ends when recv() has nothing left.
+            self.reply_failed = True
 
     async def _send(self, message):
         # Send first, log second: the response to StartTransaction (carrying
