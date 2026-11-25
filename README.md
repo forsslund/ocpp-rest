@@ -178,7 +178,8 @@ overview; the sections after it explain the behaviour behind the routes.
 
 - JSON in and out. Errors from the handlers are `{"error": "..."}`: a
   CALLERROR from the box is `502` with the box's error text, a box that does
-  not answer is `504`, a known but disconnected box is `409`, an unknown id
+  not answer is `504`, a known but disconnected box is `409` (also when its
+  connection closes or is superseded during the call), an unknown id
   is `404`. Not every response is JSON, though: a path that matches no route
   gets aiohttp's plain-text `404: Not Found` (so does every `/sim` path
   outside sim mode), a wrong method a plain-text `405`, `/` is the HTML
@@ -387,7 +388,8 @@ gateway's back locks out a box that has one. One key is pending at a time.
   malformed answer): the box may hold the key, so it stays pending
   (`change: "pending"`, the event's `box_status` says what the box
   answered). A CALLERROR or timeout still fails the REST call with the
-  usual `502`/`504` `{error}`, and the event says `box_status: "error: …"`.
+  usual `502`/`504` `{error}`, a connection that closes during the call
+  with `409`, and the event says `box_status: "error: …"`.
   Admission accepts it besides the old key (or, with no old key, any
   handshake). Aura closes the socket and reconnects with the key at once;
   a box still on the old connection after `AUTH_KEY_CLOSE_AFTER_S` is

@@ -277,6 +277,7 @@ class Gateway:
             log.warning("%s: new connection from %s supersedes the one from %s",
                         cp.id, cp.remote_address, old.remote_address)
             old.superseded = True
+            old.gone.set()      # before its socket is closed: a half-open one takes its time
             self.spawn(old.close("superseded by a newer connection"), name=f"close_old:{cp.id}")
         self.connections[cp.id] = cp
         await self.hydrate_state(cp.id)
@@ -291,6 +292,7 @@ class Gateway:
     async def unregister(self, cp, reason) -> None:
         # Clean up per connection, not per id: a stale socket's cleanup must
         # never remove a newer live connection (underlag §8).
+        cp.gone.set()
         if self.connections.get(cp.id) is cp:
             del self.connections[cp.id]
             await self.events.emit("disconnected", cp.id, reason=str(reason))
@@ -316,13 +318,28 @@ class Gateway:
         """Send one call and return the response as a dict. At most one
         outstanding call per charge point (Aura serialisation, §4.1 guarantee
         10). A CALLERROR from the box becomes a GatewayError -- quirks must
-        show, never be swallowed (suppress=False)."""
+        show, never be swallowed (suppress=False).
+
+        A call whose connection closes or is superseded fails at once (409):
+        its answer cannot come any more, and until it gave up it would keep
+        the lock from the box's next connection for up to CALL_TIMEOUT."""
         lock = self._call_locks.setdefault(cp.id, asyncio.Lock())
         async with lock:
             if self.connections.get(cp.id) is not cp:
                 raise GatewayError(f"{cp.id}: connection is gone", 409)
+            request = asyncio.ensure_future(cp.call(payload, suppress=False))
+            gone = asyncio.ensure_future(cp.gone.wait())
             try:
-                result = await cp.call(payload, suppress=False)
+                await asyncio.wait({request, gone}, return_when=asyncio.FIRST_COMPLETED)
+                answered = request.done()
+            finally:
+                request.cancel()
+                gone.cancel()
+            if not answered:
+                raise GatewayError(
+                    f"{cp.id}: connection closed or superseded with {type(payload).__name__} unanswered", 409)
+            try:
+                result = request.result()
             except TimeoutError:
                 # `from None`: the library's message holds the whole call,
                 # which may carry an AuthorizationKey.

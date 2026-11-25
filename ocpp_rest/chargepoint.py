@@ -83,6 +83,7 @@ class ChargePoint(BaseChargePoint):
         self.last_message_mono = time.monotonic()
         self.booted = False        # BootNotification seen on *this* connection
         self.superseded = False    # a newer connection for the same id took over
+        self.gone = asyncio.Event()   # closed or superseded: a pending call to the box fails
 
     # --- traffic ------------------------------------------------------------
 

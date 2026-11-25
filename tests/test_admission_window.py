@@ -218,7 +218,7 @@ async def test_racing_registrations_do_not_interleave():
     class Conn:
         def __init__(self, address):
             self.id, self.remote_address, self.key_ok, self.superseded = "SIM-R", address, False, False
-            self.connected_at = None
+            self.connected_at, self.gone = None, asyncio.Event()
 
         def silence(self):
             return 0.0
