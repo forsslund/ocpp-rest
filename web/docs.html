@@ -23,10 +23,11 @@
 <body>
 <noscript>This page renders <a href="openapi.yaml">openapi.yaml</a> with JavaScript. The file itself is the contract and reads fine as text.</noscript>
 <div id="swagger-ui"></div>
-<!-- Swagger UI's own classes, so the note is set like the rest of the page
-     without a stylesheet of its own. -->
-<div class="swagger-ui"><div class="wrapper"><div class="info">
-<p>This page is for reading: "Try it out" is switched off, so it sends no requests to any gateway. To call the API, use <code>curl</code> or a client of your own with the gateway's key.</p>
+<!-- Shown by docs/swagger-initializer.js where there is no gateway to call
+     (GitHub Pages). Swagger UI's own classes, so the note is set like the
+     rest of the page without a stylesheet of its own. -->
+<div class="swagger-ui" id="read-only-note" hidden><div class="wrapper"><div class="info">
+<p>This page is for reading: there is no gateway behind it, so "Try it out" is switched off. To try the API from a page like this one, start a gateway (README, "Run") and open its <code>/docs</code>.</p>
 </div></div></div>
 <script src="docs/swagger-ui-bundle.js"></script>
 <script src="docs/swagger-initializer.js"></script>

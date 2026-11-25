@@ -149,9 +149,9 @@ paths:
       summary: Documentation page
       description: |
         An HTML page that renders `/openapi.yaml` in the browser (Swagger
-        UI). It is for reading only: "Try it out" is switched off, so the
-        page sends no requests to the API, and it loads nothing from other
-        hosts. Public.
+        UI). "Try it out" sends requests to the gateway that serves the
+        page, with the key typed under "Authorize". The page loads nothing
+        from other hosts. Public.
       security: []
       responses:
         '200':
@@ -202,7 +202,7 @@ paths:
       tags: [docs]
       operationId: docsInitializer
       summary: The documentation page's settings
-      description: The short script that starts the renderer on `/docs` with its settings (read-only, no outside requests). Public.
+      description: The short script that starts the renderer on `/docs` with its settings (requests go to this gateway only). Public.
       security: []
       responses:
         '200':

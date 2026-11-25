@@ -1,5 +1,5 @@
 """The documentation the gateway serves: /docs renders /openapi.yaml with a
-vendored Swagger UI. The page, its assets and the spec are public, read-only,
+vendored Swagger UI. The page, its assets and the spec are public, static,
 and the same files GitHub Pages publishes (.github/workflows/pages.yml)."""
 from __future__ import annotations
 
@@ -53,11 +53,17 @@ def test_page_loads_nothing_from_other_hosts():
     assert tuple(DOCS_ASSETS) == ASSET_PATHS
 
 
-def test_page_is_read_only_and_asks_no_outside_service():
+def test_page_calls_only_its_own_gateway_and_is_read_only_elsewhere():
     assert 'url: "openapi.yaml"' in INITIALIZER             # relative, as in the page
-    assert "supportedSubmitMethods: []" in INITIALIZER      # no "Try it out" on any method
+    # A gateway serves the page at /docs: there "Try it out" is on and aimed
+    # at that gateway. Elsewhere (GitHub Pages): no "Try it out", no Authorize.
+    assert r'var onGateway = /\/docs$/.test(window.location.pathname);' in INITIALIZER
+    assert 'supportedSubmitMethods: onGateway ? ["get", "put", "post", "delete", "patch"] : []' in INITIALIZER
+    assert "plugins: [onGateway ? ThisGatewayAsServer : NoAuthorizeButton]" in INITIALIZER
+    assert "persistAuthorization" not in INITIALIZER        # the key is not stored in the browser
     assert "validatorUrl: null" in INITIALIZER              # no badge from validator.swagger.io
     assert not re.search(r"https?://", INITIALIZER)
+    assert 'id="read-only-note" hidden' in PAGE             # the note shows only where it is true
 
 
 async def test_docs_are_served(service):
