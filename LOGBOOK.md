@@ -573,3 +573,83 @@ message.
 
 Not verified: a real person clicking through the page in an ordinary
 browser, and the page behind a reverse proxy prefix.
+
+## 2026-11-25 — a call fails when its connection closes (PR, not merged)
+
+The gateway defect noted in the entry above, fixed. A box that dropped with
+a gateway call unanswered and came back had every call on its new
+connection queued behind the dead one until `CALL_TIMEOUT` (60 s): limits,
+the default profile at session start, RemoteStart, the capability read.
+
+**Changed.** `Gateway.call` waits for the answer or for the connection to
+be gone, whichever comes first. "Gone" is an `asyncio.Event` on the
+`ChargePoint`, set in `unregister` (the socket closed) and in `_register`
+when a newer connection supersedes it. The second matters: the old socket
+of a superseded box is typically half-open, and closing it takes the
+websocket close timeout (10 s) before `unregister` runs. The simulated
+box's fix from yesterday (wait for the socket to close) would not cover
+that; with only the `unregister` signal the superseded test below waits
+8 s. The failed call is `409` with `<id>: connection closed or superseded
+with <Action> unanswered`. 409 is what `openapi.yaml` already documents
+for this (`NotConnected`: "or its connection went away during the call"),
+and what a call that was still queued for the lock already got
+("connection is gone").
+
+**What the callers do with it** is what they already did with a timeout,
+only at once; nothing new was added:
+
+- REST commands (start, stop, unlock, raw `ocpp/{action}`): 409 instead of
+  504 after the timeout, and the `command` event has
+  `result: {error, status: 409}`.
+- A limit (`apply_limit`, from PUT/DELETE limit, session start, a learned
+  session, TTL expiry, the refresh, the divergence re-send): the issued row
+  and the `limit_sent` event get `box_status: "error: ..."`, and
+  `PUT limit` answers 200 with that `box_status`. Nothing believes the
+  limit was delivered. It is re-sent on the new connection by the dead-man
+  refresh, for which a profile whose last send was not Accepted is always
+  due: at its next pass, `REFRESH_INTERVAL_S / 4` (150 s) apart. A new PUT
+  of the same limit also re-sends it. With `SAFETY_NET=off` there is no
+  refresh, and it waits for the next PUT; that is how a timed-out limit
+  has always behaved and it is left so.
+- Key rotation: the key stays pending, `auth_key {change: "pending",
+  box_status: "error: ..."}`, the REST call is 409. The box may hold the
+  key; admission and the settle loop sort it out as after a timeout.
+- The capability read (after boot, after a reconnect without boot, before
+  a first limit): an `error` event (`where: GetConfiguration`), as before.
+  The read on the new connection no longer waits.
+- TriggerMessage after a limit change: a `command` event with the error.
+
+**Verified by running.** `tests/test_call_on_close.py`, four tests, each
+with `call_timeout_s=8` and a 3 s bound: a call pending when the box drops
+and reconnects; a call pending on a connection that is superseded while
+still open (the old peer is a raw socket that neither reads nor answers
+the close frame); a limit in flight when the box drops (recorded as
+failed, the box does not have it, `refresh_profiles()` re-sends it on the
+new connection, Accepted); a rotation in flight (409, key pending). On
+`main` without the fix all four fail, at 8.0-8.1 s. With it: the four
+alone 30 times and the whole suite 16 times (4 in sequence, 12 four at a
+time), no failure. 97 tests.
+
+**Not verified.** Nothing on hardware. The refresh *loop* picking the
+failed limit up by itself was not run, only `refresh_profiles()` called
+directly; that a new PUT of the same limit re-sends it is read from the
+code. A send on a socket that is closed but not yet unregistered still
+gives 502 (`ConnectionClosed`), as before; the window is the time between
+the close and the end of the handler in progress.
+
+**For Jonas.**
+
+- `openapi.yaml` is not touched and the status code is the documented
+  one, but the text of `rotateAuthKey` does not mention the case: the
+  description says a failed call is "that `502`/`504` error; the key then
+  stays pending", and its 409 says "Not connected, or a key is already
+  pending". After this change 409 can also mean "the connection closed
+  during the call, and the key stays pending". Proposed wording is in the
+  pull request.
+- What a consumer can notice: in this situation the answer is 409 at once
+  where it was 504 after `CALL_TIMEOUT`, and `box_status` reads `error:
+  ... connection closed or superseded ...` where it read `error: ... did
+  not answer within 60 s`. LeanCPMS (`cpms/ocpi/roaming.py`) reads a 409
+  on stop as "no transaction, already stopped" and reports ACCEPTED. It
+  already did so for a box that is not connected; a stop whose connection
+  closes mid-call now lands there too, where it was TIMEOUT.
