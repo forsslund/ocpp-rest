@@ -837,7 +837,11 @@ def triggers(events):
 async def test_changed_limit_triggers_fresh_meter_values(service_factory, simbox_factory):
     # A box sampling every 30 s (as Aura does): without the trigger the
     # balancer would not see the new current for up to 30 s.
-    svc = await service_factory(meter_trigger_delay_s=0.5)
+    # The delay is longer than a second because the box stamps its samples in
+    # whole seconds, and a sample not later than the limit change counts as
+    # predating it (verdict "pending"): a sample taken 0.5 s after the change
+    # is stamped earlier than the change whenever both fall in one second.
+    svc = await service_factory(meter_trigger_delay_s=1.1)
     box = await simbox_factory(svc, cp_id="SIM-T", meter_interval=30)
     api = await Api(svc.rest_url).open()
     try:
@@ -870,7 +874,7 @@ async def test_changed_limit_triggers_fresh_meter_values(service_factory, simbox
         cmd = triggers(await api.events(since=mark, event="command"))
         assert len(cmd) == 1 and cmd[0]["seq"] < mv["seq"]
         delay = (datetime.fromisoformat(cmd[0]["ts"]) - datetime.fromisoformat(last_sent["ts"])).total_seconds()
-        assert delay >= 0.5
+        assert delay >= 1.1
         await asyncio.sleep(0.8)
         assert box.triggers_received == 2
         assert box.meter_values_sent == 2                                # both triggered, no periodic yet
@@ -947,3 +951,28 @@ async def test_events_paging_and_wire_log(service, api, simbox):
     # unencoded '+' (as typed into curl) is tolerated too
     st, later2 = await api.get(f"/wire?chargepoint_id=SIM-A&since_ts={since}")
     assert st == 200 and len(later2["wire"]) >= len(later["wire"])
+
+
+# --- the simulated box itself -----------------------------------------------
+
+async def test_simbox_reconnects_when_closed_with_a_call_unanswered():
+    """A server that closes while the box waits for an answer: the box
+    reconnects after reconnect_delay, not after its response timeout."""
+    from websockets.asyncio.server import serve
+
+    from ocpp_rest.simbox import SimBoxConfig, SimBoxRunner
+
+    async def handler(ws):
+        await ws.recv()                    # BootNotification, left unanswered
+        await asyncio.sleep(0.1)
+        await ws.close(code=1001)
+
+    async with serve(handler, "127.0.0.1", 0, subprotocols=["ocpp1.6"]) as server:
+        port = server.sockets[0].getsockname()[1]
+        box = await SimBoxRunner(SimBoxConfig(
+            cp_id="SIM-X", url=f"ws://127.0.0.1:{port}", ctl_port=None,
+            reconnect_delay=0.1, response_timeout=30)).start()
+        try:
+            await wait_for(lambda: box.connections >= 2, timeout=3, msg="reconnect after the close")
+        finally:
+            await box.stop()
