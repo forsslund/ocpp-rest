@@ -19,8 +19,8 @@ PAGE = (WEB / "docs.html").read_text(encoding="utf-8")
 INITIALIZER = (WEB / "swagger-initializer.js").read_text(encoding="utf-8")
 # web/vendor/README.md says how to update the files and these values.
 VENDORED_SHA256 = {
-    "swagger-ui-bundle.js": "36eeb4d5640b9c036b1d0f854499af1cceebbdb260b790a03a18be5e8488fbf5",
-    "swagger-ui.css": "c3cfe8248c4b0b89673600fb829924eafbac6de4bc4b2b06f5f5243483074d0a",
+    "swagger-ui-bundle.js": "b164c5a22535e40dae08c00271674a67e437ec195098c55fcedf8ffac7ac3c88",
+    "swagger-ui.css": "7eb9f5a125e4bc9b3f0b71869b66d1a3d7c501f972f53d44ef91c2ae6c5bda5e",
 }
 ASSET_PATHS = ("/docs/swagger-ui-bundle.js", "/docs/swagger-ui.css", "/docs/swagger-initializer.js")
 

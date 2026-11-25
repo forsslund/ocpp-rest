@@ -451,3 +451,23 @@ Open: as before, the Pages workflow has never run. With devtools open a
 browser asks for `/docs/swagger-ui.css.map`, which is not served (401
 with a key set, 404 without); nothing else follows from it. A deploy of
 this change restarts the gateway, as every code change does.
+
+## 2026-11-25 — Swagger UI 5.36.0
+
+The vendored `swagger-ui-dist` goes from 5.34.1 to 5.36.0 (published
+2026-11-23), at Jonas's request. The tarball's SHA-512 matches the
+integrity value in the npm registry. Changed: `swagger-ui-bundle.js` and
+`swagger-ui.css` in `web/vendor/`, and their SHA-256 in
+`web/vendor/README.md` and `tests/test_docs.py`. The licence files are
+identical to the previous ones. No setting changed.
+
+Verified: the docs tests pass. Headless Chrome rendered the site as the
+Pages workflow assembles it: 36 operations in 11 tags, no "Try it out",
+no console message and no Content-Security-Policy violation. The version
+is two days old, younger than `web/vendor/README.md` recommends.
+
+Not done: removing the Authorize button. Swagger UI has no setting for
+it; the button is shown whenever the spec declares a security scheme. The
+ways to remove it are a few lines of our own (a plugin in
+`web/swagger-initializer.js` that replaces the button component, or a CSS
+rule), which Jonas asked not to do unless it was a setting.
