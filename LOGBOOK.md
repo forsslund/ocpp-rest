@@ -661,3 +661,108 @@ Commissioned by Jonas: the description of `rotateAuthKey` and its `409`
 now say that the connection closing during the call answers 409 and
 leaves the new key pending, so a consumer does not read that 409 as
 "nothing happened". Two sentences; no behaviour changed.
+
+## 2026-11-25 — the refresh test and the rotation in the spec test (issue #11, PR, not merged)
+
+Three CI runs on `swagger-ui-5.36.0`, before #13 and #14 were in that
+branch, failed on tests #13 did not cover. Verdict per test, then what is
+still open.
+
+**`test_refresh_leaves_recent_profiles_alone`: two defects in the test,
+and one small one in the gateway, which is fixed here.** All three can
+still happen on `main` as it was (5399e4c); none was touched by #13 or #14.
+Alone on this machine the test passed 30 of 30, so each cause was made to
+show by holding the gateway's side of one `SetChargingProfile`:
+
+- *`ValueError`, no `limit_sent` with reason "change"* (run 45575872157).
+  The event was not late and not lost: the limit went out once, with
+  another reason. A refresh check that comes while the session's first
+  profile is on its way finds nothing issued and queues a forced re-send
+  behind it. If the PUT stores its limit before that queued job runs, the
+  job sends the PUT's 16 A with reason `refresh`, and the PUT's own send
+  finds the box already has it: `200`, `applied: true`, "not re-sent". The
+  box got the right limit, at once, one time. Reproduced with the first
+  send held 0.3 s before and 0.2 s after the call: events `session_start
+  6 A, refresh 16 A, refresh, ...` and the CI's `ValueError`.
+- *A needless second send* (found on the way; the same queued job when the
+  PUT is not in between, or is ahead of it). The queued refresh re-sent the
+  profile that had just been sent, 0.05 s later: `[0.05, 0.81, 0.81]` in
+  the test. This is the gateway defect: the refresh decided before it had
+  the lock and did not look again. On a real box it is one extra
+  `SetChargingProfile` (an Aura flaps ~6 s) right after a session start or
+  a limit change, when the 150 s refresh check happens to fall while that
+  send is in flight; with a send taking a second or two, in the order of
+  one start in a hundred. **Fixed:** `apply_limit(only_if_due=True)` asks
+  again under the lock, and a refresh whose profile is fresh by then sends
+  nothing. New test `test_refresh_does_not_follow_a_send_in_flight` (the
+  box holds its answer 0.3 s, `refresh_profiles()` is called meanwhile):
+  two sends before the fix, one after.
+- *`AssertionError: [0.626, 0.810, 0.809]`* (run 45575878925). The test
+  measured the gap between `limit_sent` events. An event is stamped after
+  the box's answer; the refresh goes by `sent_at`, taken before the call.
+  The gap between events is the gap between sends plus the difference of
+  two round trips, and the bound had 0.05 s to spare. Reproduced with the
+  change's answer 0.15 s late: `[0.640, 0.805, 0.805]`. Why the change's
+  round trip was 0.12 s longer on CI is not known (no log); the gateway
+  reads the box's messages one at a time, so an answer waits behind a
+  StatusNotification or MeterValues being handled.
+
+The test now records `reason`, `amps` and `sent_at` of every send as the
+gateway stores them, takes the change as the first send of 16 A whatever
+its reason, waits for two refreshes instead of sleeping 2.6 s, and holds
+the lower bound exactly (0.75 s: it is the gateway's own comparison). The
+upper bound is unchanged.
+
+**`test_real_responses_match_the_spec`, `timed out ... auth_key ...
+active`: the simulated box, fixed in #13.** Reproduced with the box as it
+was before #13 (`SimBox.call` put back) and the gateway holding the answer
+to a StatusNotification when the box closes after the rotation: the CI's
+message; with the box of `main`: passes. That CI hit exactly this is
+still inferred from the message.
+
+**Open: a gateway defect in the same place, not fixed.** With the gateway
+0.1 s late in answering MeterValues, this test fails on `main` 15 times of
+40, at the rotate call: `409 ... connection closed or superseded with
+ChangeConfiguration unanswered`, although the box answered `Accepted`
+before it closed. Two things, both seen in the log:
+
+1. The gateway is handling a box message when the box answers and closes.
+   Its reply to that message fails, the read loop ends, and the answer
+   already received is never read. This was so before #14 too (then a
+   `504` after `CALL_TIMEOUT`).
+2. With the read loop kept alive (tried, not kept), the answer is read,
+   and the call still fails: the connection is gone before the `ocpp`
+   library has finished validating the answer in its thread, and since #14
+   "gone" wins.
+
+For a real box: Aura closes right after it answers the key rotation. If
+the gateway is busy with one of its messages at that moment, `POST
+auth/rotate` answers `409` and the key stays `pending` although the box
+took it. It heals by itself (the box reconnects with the key and admission
+makes it active), but the caller is told it failed. The same would hold
+for `Reset`. Whether case 2 also happens with no message in between, for
+a box that closes within a millisecond of its answer, is **not
+determined**: the experiment for it hung and was stopped. A fix is two
+small changes (keep reading after a failed reply; let an answer that was
+read count), in the code #14 added, so it is left for a decision. Until
+then the rotation tests can fail on a machine where one handler takes
+more than the simulated box's 50 ms.
+
+**Looked at for the same classes.** Changed:
+`test_unchanged_limit_and_refresh_do_not_trigger` (the same 2.6 s sleep
+for two refreshes; it waits for them now). Left:
+`test_safety_net_fallback_when_not_refreshed` (window 1 s on a
+whole-second `startSchedule`: a PUT in the last milliseconds of a second
+leaves the first period too short to be seen; held to x.985-x.996 it
+passed 4 of 4, so not shown and not changed);
+`test_safety_net_refresh_keeps_the_window_open` (3.2 s sleep is the
+point); `test_changed_limit_triggers_fresh_meter_values` (`delay >= 1.1`
+compares two events in an order that makes it exact); the `timeout=`
+waits around reconnect and unresponsiveness in `test_e2e.py`,
+`test_sim.py` and `test_admission_window.py` were listed, not examined.
+
+**Runs with the changes.** The three tests alone: 30 of 30. The suite: 13
+runs clean (98 tests; 12 of them four at a time). Two more batches of four
+ran while the machine's load average was 100-230 from something else: one
+had 2-5 failures per run and the other was stopped at its time limit; the
+failing tests were not recorded, so they say nothing either way.
