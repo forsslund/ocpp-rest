@@ -13,7 +13,7 @@ from .util import json_dumps, jsonable
 log = logging.getLogger("ocpp-rest.events")
 
 EVENT_FIELDS: dict[str, tuple[str, ...]] = {
-    "connected": ("remote_address",),
+    "connected": ("remote_address", "auth_key_status"),
     "boot": ("vendor", "model", "firmware", "serial", "meter_type", "capabilities"),
     "disconnected": ("reason",),
     "unknown_chargepoint": ("remote_address", "path", "admitted", "reason"),

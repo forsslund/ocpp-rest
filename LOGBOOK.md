@@ -855,3 +855,67 @@ not measured here. More than 16 messages buffered behind the failed reply
 entry above, none of them seen to fail: `test_safety_net_fallback_when_not_refreshed`
 (a PUT in the last milliseconds of a second), and the `timeout=` waits
 around reconnect and unresponsiveness that were listed, not examined.
+
+## 2026-12-06 — `connected` carries `auth_key_status` (PR, not merged)
+
+Decided by Jonas today, who commissioned the change to `openapi.yaml`.
+
+**Why.** The gateway writes an `auth_key` event when a key changes through
+its API, and at the handshake that makes a pending key the key. A key
+whose hash reaches the database any other way is in no event: on
+production, a box whose key was put into the gateway's database by hand
+when the box was moved here from another gateway instance. The same holds
+for any key under an event log that is started anew. A consumer that keeps
+the key's state from the events (LeanCPMS's read model) then says "no key"
+for good while the gateway requires one. Only `superseded` carried the
+status, and that comes only when a new connection replaces a live one.
+
+**Changed.** `connected` has a second field, `auth_key_status` (`none`,
+`pending`, `active`: the charger resource's vocabulary, `AuthKeyStatus` in
+the contract), the box's key as the gateway holds it when the connection
+is registered. `superseded` and `connected` of one registration now share
+one read of the row, so they carry the same status.
+
+**The order in the log.** Admission runs before registration, so the
+handshake that activates a pending key writes `auth_key {change: active}`
+first and `connected` with `active` after it. To keep that true in
+general, the registration reads the status and writes its events under the
+box's key lock, the lock every `auth_key` event is already written under
+(admission, `PUT`, rotation, settling). Without it a `PUT {auth_key:
+null}` could land between the read and the write: `cleared`, then
+`connected` saying `active`, and a consumer that takes the last word would
+be wrong until the next connection. The lock is held for one row read and
+one or two inserts; nothing that holds it waits for a registration, so the
+order is always registration lock, then key lock. One exception remains
+and is in the contract: `pending` can show in `connected` before the
+`auth_key {change: pending}` of the same rotation, because the pending
+hash is stored before the box is asked and the event is written when it
+has answered. A row deleted between admission and registration gives
+`none`, as `superseded` already did.
+
+**Compatibility.** A new field in `data`; the README has always told
+consumers to tolerate fields they do not know. Events already in a log do
+not have it (the contract says so), and nothing is back-filled: the log is
+append-only. Deployed, the gateway restarts, every box reconnects, and
+every box's first `connected` after that carries its status. The version
+number is not raised (0.3.0): left to Jonas.
+
+**Verified by running.** 107 tests (105 before): a key whose hash is put
+into the store without an event gives `connected` with `active` and no
+`auth_key` event, and `none` at the connection after `PUT {auth_key:
+null}`; the Aura rotation gives `connected none`, `auth_key pending`,
+`auth_key active`, `connected active` in that order; a box that comes back
+on its old key while a new one is pending connects as `pending`; the
+`connected` after a `superseded` has the next `seq` and the same status;
+a registration that arrives while the key lock is held waits, and carries
+the status after the change (this test fails without the lock). The
+contract test holds the field to `openapi.yaml`.
+
+**Not verified.** Nothing on hardware or on a deployed gateway. That
+taking the key lock in the registration cannot deadlock is from reading
+every place that takes it, not from a test.
+
+**The consumer's side** is LeanCPMS's rule for `connected`
+(forsslund/leancpms, the pull request of the same day). Either can be
+deployed first: LeanCPMS ignores the field until it has the rule, and the
+rule ignores a `connected` without the field.

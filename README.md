@@ -419,6 +419,19 @@ gateway's back locks out a box that has one. One key is pending at a time.
 - `PUT {auth_key: null}` (or `""`) drops every key, pending or not, at any
   time: the manual way out.
 
+Every `connected` event carries the box's `auth_key_status` as the gateway
+holds it at that connection. A consumer that keeps the key's state from the
+`auth_key` events should take it from `connected` too: a key whose hash
+reached the database without an event (put there by hand when a box is
+moved between gateways, or under an event log that was started anew) is in
+no `auth_key` event, and the box's next connection then says it. The status
+is read and written under the same lock as the `auth_key` events, so it
+agrees with those before it in the log: the handshake that makes a pending
+key the key gives `auth_key {change: "active"}` and then `connected` with
+`active`. Only `pending` can show in `connected` first, since its
+`auth_key` event waits for the box's answer. Events logged before the
+gateway had the field (2026-12-06) lack it.
+
 Known limits (unchanged by design so far; the project lead decides):
 
 - While a box's *first* key is pending (it had no key before), the gateway
@@ -807,7 +820,8 @@ the admission window (unknown ids admitted with the spam limits, the
 deadline, close, a moved end, a restart, claimed-only under `closed`),
 `superseded` (both addresses behind a simulated proxy, the key presented,
 a party without the key refused with 401, racing registrations kept in
-order),
+order), the key's status in `connected` (a key no event told of, the
+handshake that activates a key, a key change in progress),
 event paging and the wire log, the SQLite store (types, gap-free sequence
 across a restart), and sim mode (scenario parsing, plug/unplug/car/drop-link
 driving a session end to end).
@@ -926,8 +940,9 @@ new and exist only in sim mode. Added since: 426 for plain HTTP and
 `TRUSTED_PROXIES` (2026-10-19), `TriggerMessage(MeterValues)` after a
 changed limit (2026-10-20), keys over OCPP with `auth/rotate` (2026-10-21),
 the admission window and the `superseded` event (2026-10-21, simulator only),
-and `openapi.yaml` as the contract for the REST API and event log
-(2026-10-22; until then the README's tables were).
+`openapi.yaml` as the contract for the REST API and event log
+(2026-10-22; until then the README's tables were), and `auth_key_status`
+in the `connected` event (2026-12-06).
 
 Run against hardware since 2026-10-20, on an Aura (fw 155) at a public
 station (`LOGBOOK.md`):
