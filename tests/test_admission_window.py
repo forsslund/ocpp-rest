@@ -179,6 +179,8 @@ async def test_a_box_with_a_key_cannot_be_superseded_without_it(service_factory,
                              extra_headers={"X-Forwarded-For": "198.51.100.2"})
         ev = await wait_event(api, "superseded", chargepoint_id="SIM-K")
         assert ev["data"]["auth_key_status"] == "active"
+        connected = await wait_event(api, "connected", chargepoint_id="SIM-K", remote_address="198.51.100.2")
+        assert connected["seq"] == ev["seq"] + 1 and connected["data"]["auth_key_status"] == "active"
     finally:
         await api.close()
 
@@ -192,40 +194,46 @@ def test_settings_validation(env, error):
         Settings.from_env(env)
 
 
+class SlowStore:
+    """What a registration needs of the store, slow enough for others to get in between."""
+
+    def __init__(self):
+        self.address, self.events, self.statuses, self.key_hash = None, [], [], None
+
+    async def get_chargepoint(self, cp_id):
+        await asyncio.sleep(0.01)
+        return {"id": cp_id, "auth_key_hash": self.key_hash, "auth_key_pending_hash": None}
+
+    async def list_connectors(self, cp_id):
+        return []
+
+    async def mark_connected(self, cp_id, address, now):
+        await asyncio.sleep(0.02)
+        self.address = address
+
+    async def insert_event(self, ts, cp_id, connector_id, transaction_id, event, data):
+        await asyncio.sleep(0.005)
+        self.events.append((event, data.get("new_remote_address") or data.get("remote_address")
+                            or data.get("change")))
+        self.statuses.append(data.get("auth_key_status"))
+        return len(self.events)
+
+
+class Conn:
+    def __init__(self, address):
+        self.id, self.remote_address, self.key_ok, self.superseded = "SIM-R", address, False, False
+        self.connected_at, self.gone = None, asyncio.Event()
+
+    def silence(self):
+        return 0.0
+
+    async def close(self, reason):
+        pass
+
+
 async def test_racing_registrations_do_not_interleave():
     """Three connections for one id at once: the stored address is the live one's, and each
     connection's `superseded` and `connected` are written together."""
-    class SlowStore:
-        def __init__(self):
-            self.address, self.events = None, []
-
-        async def get_chargepoint(self, cp_id):
-            await asyncio.sleep(0.01)
-            return {"id": cp_id, "auth_key_hash": None, "auth_key_pending_hash": None}
-
-        async def list_connectors(self, cp_id):
-            return []
-
-        async def mark_connected(self, cp_id, address, now):
-            await asyncio.sleep(0.02)
-            self.address = address
-
-        async def insert_event(self, ts, cp_id, connector_id, transaction_id, event, data):
-            await asyncio.sleep(0.005)
-            self.events.append((event, data.get("new_remote_address") or data.get("remote_address")))
-            return len(self.events)
-
-    class Conn:
-        def __init__(self, address):
-            self.id, self.remote_address, self.key_ok, self.superseded = "SIM-R", address, False, False
-            self.connected_at, self.gone = None, asyncio.Event()
-
-        def silence(self):
-            return 0.0
-
-        async def close(self, reason):
-            pass
-
     store = SlowStore()
     gw = Gateway(make_settings(), store=store)
     conns = [Conn(f"198.51.100.{n}") for n in (1, 2, 3)]
@@ -235,6 +243,24 @@ async def test_racing_registrations_do_not_interleave():
     assert store.events == [("connected", "198.51.100.1"),
                             ("superseded", "198.51.100.2"), ("connected", "198.51.100.2"),
                             ("superseded", "198.51.100.3"), ("connected", "198.51.100.3")]
+    assert store.statuses == ["none"] * 5
+
+
+async def test_connected_waits_for_a_key_change_in_progress():
+    """`connected` reads the key's status and is written under the box's key lock, like every
+    `auth_key` event: a change in progress lands before it in the log, and `connected` carries
+    the status after that change, never the one before it."""
+    store = SlowStore()
+    gw = Gateway(make_settings(), store=store)
+    async with gw._key_lock("SIM-R"):                  # a key change in progress (a PUT, a rotation)
+        registering = asyncio.create_task(gw.register(Conn("198.51.100.1")))
+        await asyncio.sleep(0.2)
+        assert store.events == []                      # the registration waits
+        store.key_hash = "scrypt$x"
+        await gw.events.emit("auth_key", "SIM-R", change="set")
+    await registering
+    assert store.events == [("auth_key", "set"), ("connected", "198.51.100.1")]
+    assert store.statuses == [None, "active"]
 
 
 async def test_closed_admits_claimed_boxes_and_unclaimed_rows_only_in_a_window(isolated_dir):

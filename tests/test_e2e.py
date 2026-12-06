@@ -199,6 +199,38 @@ async def test_basic_auth(service, api, simbox_factory):
     assert st == 200 and row["has_auth_key"] is False
 
 
+async def key_log(api: Api, cp_id: str, n: int) -> list[tuple[str, str]]:
+    """The box's `connected` and `auth_key` events in log order, as (event, status or change),
+    once there are `n` of them (a box is connected a moment before its `connected` is written)."""
+    async def fetch():
+        return [(e["event"], e["data"]["auth_key_status"] if e["event"] == "connected" else e["data"]["change"])
+                for e in await api.events(chargepoint_id=cp_id) if e["event"] in ("connected", "auth_key")]
+    try:
+        return await wait_for(lambda: _at_least(fetch, n), msg=f"{n} connected/auth_key events")
+    except AssertionError:
+        return await fetch()             # too few: let the caller's comparison show which
+
+
+async def test_connected_tells_of_a_key_no_event_told_of(service, api, simbox_factory):
+    """A key whose hash is in the database without an `auth_key` event (put there by hand when a
+    box was moved from another gateway, or the event log was started anew): the log says nothing
+    of it until the box connects, and `connected` then carries the status."""
+    from ocpp_rest.auth import hash_key
+
+    await api.put("/chargers/SIM-MOVED", {"name": "moved"})
+    await service.gw.store.upsert_chargepoint("SIM-MOVED", service.gw.now(), auth_key_hash=hash_key("by-hand"))
+    box = await simbox_factory(service, cp_id="SIM-MOVED", admit=False, auth_key="by-hand")
+    assert box.connected
+    assert await key_log(api, "SIM-MOVED", 1) == [("connected", "active")]
+    assert (await api.charger("SIM-MOVED"))["auth_key_status"] == "active"
+    # Dropping the key is an event, and the next connection says `none`.
+    await api.put("/chargers/SIM-MOVED", {"auth_key": None})
+    await box.drop_link("close")
+    await box.restore_link()
+    assert await key_log(api, "SIM-MOVED", 3) == [("connected", "active"), ("auth_key", "cleared"),
+                                                  ("connected", "none")]
+
+
 async def test_rotate_auth_key_the_aura_way(service_factory, simbox_factory, caplog):
     caplog.set_level("DEBUG")
     svc = await service_factory(auth_key_close_after_s=5, auth_key_confirm_s=10)
@@ -218,6 +250,10 @@ async def test_rotate_auth_key_the_aura_way(service_factory, simbox_factory, cap
         assert ch["has_auth_key"] and ch["auth_key_pending_since"] is None
         changes = [e["data"]["change"] for e in await api.events(event="auth_key")]
         assert changes == ["pending", "active"]
+        # `connected` carries the status the `auth_key` events before it add up to: the
+        # handshake that used the key says `active` first, then connects as `active`.
+        assert await key_log(api, "SIM-KEY", 4) == [("connected", "none"), ("auth_key", "pending"),
+                                                    ("auth_key", "active"), ("connected", "active")]
         # The key is required now, and it is nowhere in the logs.
         nokey = await simbox_factory(svc, cp_id="SIM-KEY", admit=False, wait=False)
         await wait_for(lambda: nokey.last_handshake_status == 401)
@@ -272,6 +308,10 @@ async def test_rotate_auth_key_unused_keeps_the_old_key(service_factory, simbox_
         assert ch["has_auth_key"] and ch["connected"]
         changes = [e["data"]["change"] for e in await api.events(event="auth_key")]
         assert changes == ["set", "pending", "unused"]
+        # Back on its old key while the new one was pending: `connected` said so.
+        assert await key_log(api, "SIM-DEAF", 5) == [("auth_key", "set"), ("connected", "active"),
+                                                     ("auth_key", "pending"), ("connected", "pending"),
+                                                     ("auth_key", "unused")]
         stranger = await simbox_factory(svc, cp_id="SIM-DEAF", admit=False, wait=False, auth_key="whatever")
         await wait_for(lambda: stranger.last_handshake_status == 401)
     finally:

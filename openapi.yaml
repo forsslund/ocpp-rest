@@ -1081,7 +1081,7 @@ paths:
                     connector_id: null
                     transaction_id: null
                     event: connected
-                    data: {remote_address: 127.0.0.1}
+                    data: {remote_address: 127.0.0.1, auth_key_status: none}
                 latest_seq: 57
         '400':
           description: '`since` or `limit` is not an integer.'
@@ -2030,16 +2030,26 @@ components:
           error: '#/components/schemas/ErrorEvent'
 
     ConnectedEvent:
-      description: A connection was accepted.
+      description: |
+        A connection was accepted. `auth_key_status` is the box's key as the
+        gateway holds it when the connection is registered, so the log also
+        tells of a key that no `auth_key` event told of (a hash put into the
+        database by hand, a log started anew). It agrees with the `auth_key`
+        events before it in the log: a handshake that makes a pending key the
+        key gives `auth_key` with `active`, then `connected` with `active`.
+        Only `pending` can come here first: the `auth_key` event for it is
+        written when the box has answered the rotation. Events logged before
+        the gateway had this field (2026-12-06) lack it.
       allOf:
         - $ref: '#/components/schemas/EventEnvelope'
         - properties:
             event: {const: connected}
             data:
               type: object
-              required: [remote_address]
+              required: [remote_address, auth_key_status]
               properties:
                 remote_address: {type: [string, 'null']}
+                auth_key_status: {$ref: '#/components/schemas/AuthKeyStatus'}
       example:
         seq: 2
         ts: '2026-10-21T18:01:30.466342+00:00'
@@ -2047,7 +2057,7 @@ components:
         connector_id: null
         transaction_id: null
         event: connected
-        data: {remote_address: 127.0.0.1}
+        data: {remote_address: 127.0.0.1, auth_key_status: none}
 
     BootEvent:
       description: '`BootNotification` and the capability read after it; also after the capability read on a reconnect without `BootNotification`.'

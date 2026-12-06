@@ -284,11 +284,19 @@ class Gateway:
         await self.hydrate_state(cp.id)
         self._last_touch[cp.id] = time.monotonic()
         await self.store.mark_connected(cp.id, cp.remote_address, self.now())
-        if superseded is not None:
+        # The key's status is read and written to the log under the box's key
+        # lock, as every `auth_key` event is: `connected` then says what the
+        # `auth_key` events before it add up to (after a handshake that made a
+        # pending key the key: `auth_key {active}`, then `connected` with
+        # `active`), and a change made meanwhile comes after it. A consumer
+        # can take the status from here, also for a key no event told of.
+        async with self._key_lock(cp.id):
             row = await self.store.get_chargepoint(cp.id)
             status = self.auth_key_json(row)["auth_key_status"] if row else "none"
-            await self.events.emit("superseded", cp.id, auth_key_status=status, **superseded)
-        await self.events.emit("connected", cp.id, remote_address=cp.remote_address)
+            if superseded is not None:
+                await self.events.emit("superseded", cp.id, auth_key_status=status, **superseded)
+            await self.events.emit("connected", cp.id, remote_address=cp.remote_address,
+                                   auth_key_status=status)
 
     async def unregister(self, cp, reason) -> None:
         # Clean up per connection, not per id: a stale socket's cleanup must
