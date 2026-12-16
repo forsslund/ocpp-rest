@@ -221,6 +221,8 @@ class ChargePoint(BaseChargePoint):
             "status": status, "error_code": error_code, "ts": now,
             "info": kwargs.get("info"), "vendor_error_code": kwargs.get("vendor_error_code"),
         }
+        if old == "Preparing" and status != "Preparing":
+            self.gw.start_resolved(self.id, connector_id, left_preparing=True)
         # Persisted so GET /chargers/{id} can list the connectors of a box that
         # is offline right now, or that has not spoken since our restart.
         await self.store.save_connector_status(
@@ -253,6 +255,7 @@ class ChargePoint(BaseChargePoint):
     @on(Action.start_transaction)
     async def on_start_transaction(self, connector_id, id_tag, meter_start, timestamp, **kwargs):
         now = self.gw.now()
+        self.gw.start_resolved(self.id, connector_id)
         result, info = await self.gw.authorize(self.id, id_tag, source="start_transaction")
         stale = await self.store.active_transaction(self.id, connector_id)
         if stale is not None:

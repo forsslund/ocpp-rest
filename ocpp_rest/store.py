@@ -139,6 +139,26 @@ class Store:
             """,
             (cp_id, connector_id, status, error_code, info, vendor_error_code, now))
 
+    # Connectors set Inoperative by the gateway itself and not yet Operative
+    # again (Gateway.tend_connectors). Kept when the charge point is deleted:
+    # the box still holds the setting if it comes back.
+
+    async def owe_operative(self, cp_id: str, connector_id: int, now: datetime) -> None:
+        await self.db.execute(
+            "INSERT OR IGNORE INTO operative_owed (chargepoint_id, connector_id, created_at) "
+            "VALUES (?, ?, ?)", (cp_id, connector_id, now))
+
+    async def settle_operative(self, cp_id: str, connector_id: int | None = None) -> None:
+        """None = every connector of the box."""
+        await self.db.execute(
+            "DELETE FROM operative_owed WHERE chargepoint_id = ? AND (? IS NULL OR connector_id = ?)",
+            (cp_id, connector_id, connector_id))
+
+    async def list_operative_owed(self, cp_id: str | None = None) -> list[dict]:
+        return await self.db.fetch(
+            "SELECT * FROM operative_owed WHERE ? IS NULL OR chargepoint_id = ? "
+            "ORDER BY chargepoint_id, connector_id", (cp_id, cp_id))
+
     async def list_connectors(self, cp_id: str) -> list[dict]:
         return await self.db.fetch(
             "SELECT * FROM connectors WHERE chargepoint_id = ? ORDER BY connector_id", (cp_id,))

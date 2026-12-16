@@ -90,6 +90,15 @@ class Settings:
     # reading taken during the pause would be as misleading as a stale one.
     meter_trigger_delay_s: float = 20.0
 
+    # A connector still Preparing without a transaction this many seconds
+    # after a remote start should have timed out (the box's own
+    # ConnectionTimeOut) is released with ChangeAvailability Inoperative,
+    # Operative; 0 = never. An Aura (fw 155) leaves it hung for good when the
+    # other connector was started meanwhile. The margin is for a box whose
+    # clock or StatusNotification is a little late: releasing too early would
+    # cancel a driver's valid start.
+    hung_start_margin_s: float = 30.0
+
     heartbeat_interval_s: int = 60
     call_timeout_s: float = 60.0
     # A box that merely reconnects sends no BootNotification (Dawn, verified
@@ -151,6 +160,7 @@ class Settings:
         s.refresh_interval_s = float(e.get("REFRESH_INTERVAL_S", s.refresh_interval_s))
         s.divergence_samples = int(e.get("DIVERGENCE_SAMPLES", s.divergence_samples))
         s.meter_trigger_delay_s = float(e.get("METER_TRIGGER_DELAY_S", s.meter_trigger_delay_s))
+        s.hung_start_margin_s = float(e.get("HUNG_START_MARGIN_S", s.hung_start_margin_s))
         s.heartbeat_interval_s = int(e.get("HEARTBEAT_INTERVAL_S", s.heartbeat_interval_s))
         s.call_timeout_s = float(e.get("CALL_TIMEOUT", s.call_timeout_s))
         s.capabilities_delay_s = float(e.get("CAPABILITIES_DELAY_S", s.capabilities_delay_s))

@@ -919,3 +919,77 @@ every place that takes it, not from a test.
 (forsslund/leancpms, the pull request of the same day). Either can be
 deployed first: LeanCPMS ignores the field until it has the rule, and the
 rule ignores a `connected` without the field.
+
+## 2026-12-16 — A hung remote start is released (PR, not merged)
+
+Asked for by Jonas after today's measurements.
+
+**The fault, measured on one real Aura (fw 155).** A remote start on each of
+the two connectors, the second within `ConnectionTimeOut` of the first, no
+cable in: the connector started first stays in `Preparing` for good; the
+second goes back to `Available` after exactly `ConnectionTimeOut`. 4 of 4
+times with 40 s between the starts, in both connector orders. With 160 s
+between them (timeout 150 s) it did not happen. Seen in the field
+2026-12-14 with a timeout of 60 s: still `Preparing` about 26 h later, and
+`TriggerMessage(StatusNotification)` still said so. The likely cause, a
+guess: one timer shared by the connectors.
+
+**What releases it, measured on the same box.** `ChangeAvailability`
+`Inoperative` then `Operative` on that connector: `Preparing` →
+`Unavailable` within about 1 s, then `Unavailable` → `Available` within
+about 1 s of `Operative`. 2 of 2, once with 15 s between the calls and once
+with about 1 s; both times the other connector was already `Available` and
+no cable was in. A new remote start also releases it, after a full timeout,
+but it restarts a timer (and could hang the other connector) and could start
+a charge nobody pays for, so it is not used.
+
+**Built.** The gateway keeps every remote start the box has not refused (the
+start endpoint and the raw call) until a transaction starts or the connector
+leaves `Preparing`. A sweep every `EXPIRY_CHECK_INTERVAL_S` releases a
+connector still in `Preparing` `HUNG_START_MARGIN_S` (new, 30 s, 0 = never)
+after `ConnectionTimeOut`, with the two calls 1 s apart. README, "What it
+does on its own", has the rules. Those worth knowing the reason for:
+
+- *The timeout is read again before acting.* The value read at boot goes
+  stale when somebody changes the key with a raw `ChangeConfiguration`
+  (60 → 150 on a real box today, no reboot). Acting on 60 would have
+  cancelled starts that were good for another minute.
+- *All starts on the box must have run out first,* since nobody knows what
+  the release does to the shared timer, if that is what it is.
+- *`Operative` is a debt in the database* (table `operative_owed`, migration
+  0003), written before `Inoperative` is sent and removed when the box has
+  accepted `Operative`. One rule then covers a gateway restart, a lost
+  connection and an unanswered call: what is owed is sent when the box is
+  there. The event log was the alternative; it is written after the call,
+  so a stop in between would leave no trace of it.
+- *One lock per box around every `ChangeAvailability`,* the gateway's pair
+  and other callers' alike, so that an `Inoperative` somebody sends on
+  purpose comes before or after the pair and is never undone by it.
+
+**For consumers.** The connector shows `Unavailable` for a second or two
+before it is `Available`; a consumer that calls that out of order will say
+so for that long. Two `command` events with `caller: "ocpp-rest"`.
+`openapi.yaml` is not touched: the schema allows them, but the text of
+`CommandEvent` still says that the gateway's only call of its own is
+`TriggerMessage(MeterValues)`. New wording is proposed in the pull request.
+
+**The simulator** has the fault, `ConnectionTimeOut` and
+`ChangeAvailability`. With `auto_plug` off it used to reject a remote start
+without a cable; now it waits for one, as the real box does. Assumed, not
+measured: that a cable in a hung connector starts the session, and that
+`Inoperative` is kept across a reboot.
+
+**Verified by running, simulator only.** 130 tests (107 before); the 23 new
+ones in `tests/test_hung_start.py` also four times side by side. The tests
+were checked against the code with parts of it taken out, and fail as they
+should: the timeout not read again; the other start not waited for; the
+debt not written; the debt not cancelled by somebody else's `Inoperative`;
+that call made without the lock. The suite now takes about two minutes
+instead of one: `ConnectionTimeOut` is in whole seconds.
+
+**Not verified.** The gateway's code against hardware. Any other box, model
+or firmware. A release while the other connector is charging or has a cable
+in, and what the release does to the other connector's timer. A cable in a
+hung connector. Whether an Aura keeps `Inoperative` across a reboot. In
+memory only: a start pending when the gateway restarts is not followed up,
+so each deploy can miss one; the connector then stays hung as before.

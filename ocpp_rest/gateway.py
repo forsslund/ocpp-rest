@@ -41,6 +41,14 @@ class VerifyState:
     reported: bool = False
 
 
+@dataclass(eq=False)
+class RemoteStart:
+    """A remote start the box has not refused, until a transaction starts, the
+    connector leaves Preparing, or it has been looked into."""
+    timeout_s: float               # the box's ConnectionTimeOut as last read; 0 = not known
+    sent_at: float | None = None   # monotonic; None = the box has not answered yet
+
+
 @dataclass
 class CpState:
     """What we know about a charge point, keyed on its id. Survives reconnects
@@ -80,6 +88,23 @@ class CpState:
         return feature_profile in {p.strip() for p in str(raw).split(",")}
 
 
+# Between the two calls that release a hung start. Measured on an Aura (fw
+# 155): about 1 s and 15 s both work.
+RELEASE_GAP_S = 1.0
+# An Operative the box did not take is sent again this often on the same
+# connection, and at once on a new one.
+OPERATIVE_RETRY_S = 60.0
+
+
+def _seconds(value) -> float | None:
+    """A positive number of seconds from a configuration value, else None."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if 0 < seconds < float("inf") else None
+
+
 def _f(value):
     return None if value is None else float(value)
 
@@ -101,6 +126,9 @@ class Gateway:
         self._new_ids: dict[str, deque[float]] = {}     # remote address -> monotonic admit times
         self._last_touch: dict[str, float] = {}
         self._meter_triggers: dict[tuple[str, int], float] = {}   # (cp, connector) -> monotonic due time
+        self._starts: dict[tuple[str, int | None], RemoteStart] = {}   # (cp, connector) -> the latest
+        self._availability_locks: dict[str, asyncio.Lock] = {}
+        self._operative_retry: dict[tuple[str, int], tuple] = {}   # (cp, connector) -> (connection, monotonic)
         self._key_locks: dict[str, asyncio.Lock] = {}
         # cp -> [first, last, count] of refused handshakes while a key is pending
         self._key_refused: dict[str, list] = {}
@@ -657,6 +685,177 @@ class Gateway:
             await asyncio.gather(*jobs, return_exceptions=True)
         return len(jobs)
 
+    # --- hung remote starts -------------------------------------------------
+    #
+    # An Aura (fw 155) given a remote start on each connector, the second
+    # within ConnectionTimeOut of the first, and no cable: the first connector
+    # stays in Preparing for good (measured 2026-12-16). Inoperative followed
+    # by Operative releases it.
+
+    def _availability_lock(self, cp_id: str) -> asyncio.Lock:
+        """Serialises every ChangeAvailability to one box, so that nobody
+        else's comes between the two of a release."""
+        return self._availability_locks.setdefault(cp_id, asyncio.Lock())
+
+    async def _start_command(self, cp, payload, args: dict, caller: str) -> dict:
+        """Send a RemoteStartTransaction and keep it in mind. It replaces the
+        connector's earlier one from before it is sent, so that a release
+        never cancels it. Only a refusal brings the earlier one back: after a
+        timeout the box may well have accepted it."""
+        if self.settings.hung_start_margin_s <= 0:
+            return await self._command(cp, "RemoteStartTransaction", payload, args, caller)
+        connector_id = args.get("connector_id")      # a raw call may leave it out, or get it wrong
+        key = (cp.id, connector_id if isinstance(connector_id, int) else None)
+        earlier = self._starts.get(key)
+        start = self._starts[key] = RemoteStart(
+            _seconds(self.state_for(cp.id).capabilities.get("ConnectionTimeOut")) or 0)
+        refused = False
+        try:
+            r = await self._command(cp, "RemoteStartTransaction", payload, args, caller)
+            refused = r.get("status") != "Accepted"
+            return r
+        finally:
+            start.sent_at = time.monotonic()
+            if refused and self._starts.get(key) is start:
+                del self._starts[key]
+                if earlier is not None:
+                    self._starts[key] = earlier
+
+    def start_resolved(self, cp_id: str, connector_id: int, left_preparing: bool = False) -> None:
+        """A transaction started, or the connector left Preparing. The latter
+        says nothing about a start the box has not answered yet."""
+        start = self._starts.get((cp_id, connector_id))
+        if start is not None and not (left_preparing and start.sent_at is None):
+            del self._starts[(cp_id, connector_id)]
+
+    def _next_hung_start(self, cp_id: str) -> tuple[int, RemoteStart] | None:
+        """A connector still in Preparing when every remote start on the box
+        has run out. While one of them may still get its cable nothing is
+        hung: what a release does to the other connector's timer is not known."""
+        starts = {n: s for (c, n), s in self._starts.items() if c == cp_id}
+        now, margin = time.monotonic(), self.settings.hung_start_margin_s
+        if any(s.sent_at is None or now < s.sent_at + s.timeout_s + margin for s in starts.values()):
+            return None
+        for connector_id, start in starts.items():
+            if self.state_for(cp_id).connectors.get(connector_id, {}).get("status") == "Preparing":
+                return connector_id, start
+            del self._starts[(cp_id, connector_id)]
+        return None
+
+    def _settled_connection(self, cp_id: str):
+        """The box's connection if it answers and has had time to boot and
+        report its connectors, else None."""
+        cp = self.connections.get(cp_id)
+        if cp is None or not cp.responsive:
+            return None
+        age = (self.now() - cp.connected_at).total_seconds()
+        return cp if age >= self.settings.capabilities_delay_s else None
+
+    async def tend_connectors(self) -> None:
+        """Release hung remote starts, and send the Operative that an
+        interrupted release still owes. One task per box, so that a slow box
+        holds up no other."""
+        boxes = {cp_id for cp_id, _ in self._starts}
+        boxes |= {row["chargepoint_id"] for row in await self.store.list_operative_owed()}
+        for cp_id in boxes:
+            if not self._availability_lock(cp_id).locked():
+                self.spawn(self._tend_connectors(cp_id), name=f"tend_connectors:{cp_id}")
+
+    async def _tend_connectors(self, cp_id: str) -> None:
+        async with self._availability_lock(cp_id):
+            cp = self._settled_connection(cp_id)
+            if cp is None:
+                return
+            owed = await self.store.list_operative_owed(cp_id)
+            for row in owed:
+                failed_on, retry_at = self._operative_retry.get((cp_id, row["connector_id"]), (None, 0))
+                if failed_on is not cp or time.monotonic() >= retry_at:
+                    await self._send_operative(cp, row["connector_id"])
+            hung = self._next_hung_start(cp_id)
+            if hung is not None and not owed:
+                await self._release(cp, *hung)
+
+    async def _release(self, cp, connector_id: int, start: RemoteStart) -> None:
+        key = (cp.id, connector_id)
+        # Read again: it may have been changed since boot, and a value too low
+        # would cancel a start that is still good.
+        timeout = await self._read_connection_timeout(cp)
+        if self.connections.get(cp.id) is not cp:
+            return
+        if timeout is None:
+            log.warning("%s: connector %s still Preparing after a remote start, but ConnectionTimeOut "
+                        "is not known -- left alone", cp.id, connector_id)
+            if self._starts.get(key) is start:
+                del self._starts[key]
+            return
+        for (cp_id, _), s in self._starts.items():
+            if cp_id == cp.id:
+                s.timeout_s = timeout
+        if await self.store.active_transaction(cp.id, connector_id) is not None:
+            self.start_resolved(cp.id, connector_id, left_preparing=True)
+            return
+        # The debt first, then a last look, with nothing awaited between that
+        # and the call taking its place in the box's queue.
+        await self.store.owe_operative(cp.id, connector_id, self.now())
+        if self._next_hung_start(cp.id) != (connector_id, start) or self.connections.get(cp.id) is not cp:
+            await self.store.settle_operative(cp.id, connector_id)
+            return
+        del self._starts[key]            # one attempt per start
+        log.warning("%s: connector %s still Preparing %g s after a remote start (ConnectionTimeOut %g s) "
+                    "-- releasing it", cp.id, connector_id, time.monotonic() - start.sent_at, timeout)
+        if await self._change_availability(cp, connector_id, "Inoperative") == "Rejected":
+            await self.store.settle_operative(cp.id, connector_id)
+            return
+        # Any other answer, or none, may mean the box took it.
+        await asyncio.sleep(RELEASE_GAP_S)
+        cp = self._settled_connection(cp.id)
+        if cp is not None:               # else tend_connectors sends it later
+            await self._send_operative(cp, connector_id)
+
+    async def _read_connection_timeout(self, cp) -> float | None:
+        try:
+            r = await self.call(cp, call.GetConfiguration(key=["ConnectionTimeOut"]))
+        except GatewayError as e:
+            log.warning("%s: GetConfiguration(ConnectionTimeOut) failed: %s", cp.id, e)
+            await self.events.emit("error", cp.id, where="GetConfiguration", message=str(e))
+            return None
+        return next((_seconds(k.get("value")) for k in r.get("configuration_key") or []
+                     if k.get("key") == "ConnectionTimeOut"), None)
+
+    async def _send_operative(self, cp, connector_id: int) -> None:
+        key = (cp.id, connector_id)
+        if await self._change_availability(cp, connector_id, "Operative") in ("Accepted", "Scheduled"):
+            await self.store.settle_operative(cp.id, connector_id)
+            self._operative_retry.pop(key, None)
+        else:
+            self._operative_retry[key] = (cp, time.monotonic() + OPERATIVE_RETRY_S)
+
+    async def _change_availability(self, cp, connector_id: int, type_: str) -> str | None:
+        """The gateway's own; a failure is recorded, not raised (None)."""
+        args = {"connector_id": connector_id, "type": type_}
+        try:
+            result = await self.call(cp, call.ChangeAvailability(**args))
+        except GatewayError as e:
+            result = {"error": str(e), "status": e.status}
+        log.log(logging.INFO if result.get("status") == "Accepted" else logging.WARNING,
+                "%s: ChangeAvailability(%s) connector %s -> %s", cp.id, type_, connector_id, result)
+        await self.events.emit("command", cp.id, connector_id=connector_id, action="ChangeAvailability",
+                               args=args, result=result, caller="ocpp-rest")
+        return None if "error" in result else str(result.get("status"))
+
+    async def _availability_command(self, cp, payload, args: dict, caller: str) -> dict:
+        """Somebody else's ChangeAvailability. An Inoperative the box took is
+        meant to last: the gateway then owes that connector (0 = all of them)
+        no Operative and has no start there to release."""
+        async with self._availability_lock(cp.id):
+            r = await self._command(cp, "ChangeAvailability", payload, args, caller)
+            if args.get("type") == "Inoperative" and r.get("status") in ("Accepted", "Scheduled"):
+                connector_id = args["connector_id"] or None
+                await self.store.settle_operative(cp.id, connector_id)
+                for key in [k for k in self._starts if k[0] == cp.id and connector_id in (None, k[1])]:
+                    del self._starts[key]
+            return r
+
     # --- transactions -------------------------------------------------------
 
     async def close_transaction_inferred(self, cp_id: str, tx: dict, reason: str) -> None:
@@ -692,8 +891,7 @@ class Gateway:
         # curl debugging works without pushing an authorization first (§4.3).
         self._recent_tags[id_tag] = time.monotonic() + self.settings.remote_start_grace_s
         args = {"id_tag": id_tag, "connector_id": connector_id}
-        r = await self._command(cp, "RemoteStartTransaction",
-                                call.RemoteStartTransaction(**args), args, caller)
+        r = await self._start_command(cp, call.RemoteStartTransaction(**args), args, caller)
         return {"status": r.get("status"),
                 "note": "the transaction starts when the box sends StartTransaction; "
                         "a TxProfile is issued automatically"}
@@ -728,6 +926,10 @@ class Gateway:
             payload = cls(**kwargs)
         except TypeError as e:
             raise GatewayError(f"bad arguments for {action}: {e}")
+        if action == "RemoteStartTransaction":
+            return await self._start_command(cp, payload, kwargs, caller)
+        if action == "ChangeAvailability":
+            return await self._availability_command(cp, payload, kwargs, caller)
         return await self._command(cp, action, payload, kwargs, caller)
 
     # --- admission management (REST) ---------------------------------------
@@ -1047,6 +1249,8 @@ class Gateway:
         if s.safety_net and s.refresh_interval_s > 0:
             self._bg.append(asyncio.create_task(
                 self._loop(self.refresh_profiles, self.refresh_tick_s(), "refresh")))
+        self._bg.append(asyncio.create_task(
+            self._loop(self.tend_connectors, s.expiry_check_interval_s, "connectors")))
         self._bg.append(asyncio.create_task(self._loop(self.prune_wire_log, 3600, "wire_prune")))
         self._bg.append(asyncio.create_task(
             self._loop(self.settle_pending_auth_keys, s.expiry_check_interval_s, "auth_key_settle")))
