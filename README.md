@@ -54,6 +54,8 @@ rest is covered by the test suite against the simulator.
   asks the box for a fresh meter reading (`TriggerMessage`).
 - Each limit is checked against `MeterValues`; a profile that did not take
   is re-sent once, then reported as `limit_divergence`.
+- A connector the box leaves hanging in `Preparing` after a remote start is
+  released (`ChangeAvailability`).
 - Running transactions are re-learned from `MeterValues` after a restart or
   a reconnect without `BootNotification`.
 - Tag authorization from a list kept over REST, with expiry and per-box scope.
@@ -154,11 +156,12 @@ curl -s -X POST localhost:8080/sim/SIM-AURA-1/connectors/1/plug -d '{"max_amps":
 | `SAFETY_FALLBACK_AMPS` / `SAFETY_FALLBACK_PHASES` | `6` / `1` | second period, forever |
 | `REFRESH_INTERVAL_S` | `600` | re-issue an active profile when it is this old; must be `< SAFETY_WINDOW_S` (checked every quarter of it) |
 | `METER_TRIGGER_DELAY_S` | `20` | after a changed limit is `Accepted` on a running transaction, send `TriggerMessage(MeterValues)` for that connector this many seconds later (the car has ramped by then); `0` = never. Only to boxes whose `SupportedFeatureProfiles` include `RemoteTrigger`; a refresh of an unchanged, already `Accepted` limit never triggers |
+| `HUNG_START_MARGIN_S` | `30` | a connector still `Preparing` without a transaction this many seconds after the box's own `ConnectionTimeOut` has passed for a remote start is released with `ChangeAvailability` `Inoperative`, then `Operative`; `0` = never. See "What it does on its own" |
 | `DIVERGENCE_SAMPLES` | `3` | consecutive `under`/`phase_mismatch` samples before the one re-send, and again before `limit_divergence` |
 | `HEARTBEAT_INTERVAL_S` | `60` | sent in `BootNotification.conf`; `responsive` = last message younger than 2× this |
 | `CALL_TIMEOUT` | `60` | seconds to wait for a box to answer a call |
 | `CAPABILITIES_DELAY_S` | `5` | read `GetConfiguration` this long after a connect without `BootNotification` |
-| `EXPIRY_CHECK_INTERVAL_S` | `5` | TTL sweep interval |
+| `EXPIRY_CHECK_INTERVAL_S` | `5` | TTL sweep interval; also how often pending keys and hung remote starts are looked at |
 | `WIRE_LOG_RETENTION_DAYS` | `90` | wire log day files older than this are deleted hourly |
 | `REMOTE_START_GRACE_S` | `120` | an `id_tag` used in a REST start is auto-accepted this long |
 | `AUTH_KEY_CLOSE_AFTER_S` | `30` | after `auth/rotate`, a box still on its old connection this long is disconnected so it reconnects with the new key |
@@ -602,6 +605,36 @@ All of this follows from the lab results, not from the spec.
   advertising `RemoteTrigger`, once after the last of a burst of changes,
   never for a refresh. The reading arrives as an ordinary `meter_values`
   event. Best effort: a failed trigger is only logged and recorded.
+- **A hung remote start is released.** An Aura (fw 155) given a remote start
+  on each connector, the second within `ConnectionTimeOut` of the first and
+  no cable in, leaves the *first* connector in `Preparing` for good (see
+  "What the hardware taught us"). When a remote start over REST has not been
+  refused, and `HUNG_START_MARGIN_S` (30 s) after `ConnectionTimeOut` the
+  connector is still `Preparing` with no transaction, the gateway sends
+  `ChangeAvailability` `Inoperative` and, a second later, `Operative`. Both
+  are `command` events with `caller: "ocpp-rest"`, and a consumer sees the
+  connector go `Preparing` → `Unavailable` → `Available` within seconds.
+  - *Never early.* `ConnectionTimeOut` is read from the box again just
+    before; if it cannot be read, or is not a positive number, nothing is
+    done. Nothing is done either while another remote start on the same box
+    is still within its time: what a release does to the other connector's
+    timer is not known. A newer start on the connector replaces the older
+    one's check.
+  - *Once per start.* With a cable in and no transaction the box is right to
+    go back to `Preparing`.
+  - *Never left `Inoperative`.* The box may keep that setting for good, so
+    the gateway notes in the database that it owes the connector an
+    `Operative` before it sends `Inoperative`, and strikes it out when the
+    box has accepted `Operative`. If the gateway stops, the box goes away or
+    a call gets no answer in between, `Operative` is sent when both are back,
+    and again every minute until it is accepted, also with
+    `HUNG_START_MARGIN_S=0`.
+  - *Somebody else's `Inoperative` stands.* One sent through
+    `POST /chargers/{id}/ocpp/ChangeAvailability` and accepted by the box
+    cancels both the check and the debt; sent during a release, it waits and
+    goes out after it.
+  - The starts themselves are kept in memory: one that was pending when the
+    gateway restarted is not followed up.
 - **Raw wire log** of every message, both directions, in
   `WIRE_LOG_DIR/<chargepoint>/<date>.jsonl`, the replay fixtures' format.
 
@@ -667,7 +700,9 @@ booleans 0/1, JSON columns are text. Tables:
 `chargepoints` (admission, claim, last boot/capabilities, first/last seen,
 remote address), `connectors` (last `StatusNotification` per connector, so an
 offline box still lists them), `transaction_counter`, `transactions`,
-`desired_limits`, `issued_limits`, `authorizations`, `events`. Consumers read
+`desired_limits`, `issued_limits`, `authorizations`, `events`,
+`operative_owed` (connectors the gateway has set `Inoperative` itself and not
+yet `Operative` again). Consumers read
 through HTTP, never the file; the tables are internal.
 
 ```bash
@@ -777,6 +812,20 @@ reconnect backoff, so deploy rarely.
 - **`RemoteStopTransaction` works, `RemoteStartTransaction` works without
   RFID, connector 0 is the box** — three community-reported quirks that do not
   apply to fw 155.
+- **Two remote starts on one Aura can hang the first.** (fw 155, 2026-12-16)
+  Both connectors started, no cable in, the second start within
+  `ConnectionTimeOut` of the first: the connector started *first* stays in
+  `Preparing` for good, the second goes back to `Available` after exactly
+  `ConnectionTimeOut`. 4 of 4 times with 40 s between the starts, in both
+  connector orders; not with 160 s between them and a timeout of 150 s. In
+  the field (2026-12-14, timeout 60 s) a connector was still `Preparing`
+  about 26 hours later, and `TriggerMessage(StatusNotification)` said the
+  same. Probably one timer shared by the connectors (a guess).
+  `ChangeAvailability` `Inoperative` then `Operative` on that connector
+  releases it at once: 2 of 2, with about 1 s and with 15 s between the
+  calls, the other connector `Available` and no cable in. A new remote start
+  also does, after a full timeout, but restarts the timer and could start a
+  charge nobody asked for.
 - **Asked 16 A, the Tesla took 14.9 A on three phases and the Leaf 15.97 A on
   one.** The limit is a ceiling, not a forecast.
 - **Aura (fw 155) has no clock-aligned meter values.** It accepts
@@ -800,7 +849,7 @@ reconnect backoff, so deploy rarely.
 ## Testing
 
 ```bash
-uv run pytest            # ~30 s; needs nothing but uv
+uv run pytest            # about two minutes; needs nothing but uv
 ```
 
 Every test gets its own SQLite file and wire log directory under pytest's
@@ -816,6 +865,10 @@ reconnect without `BootNotification`, divergence re-send and event, an
 unchanged limit not being re-sent, the refresh leaving recent profiles alone,
 a `TriggerMessage(MeterValues)` after a changed limit (one per burst, none
 for refreshes, none without `RemoteTrigger` or with `METER_TRIGGER_DELAY_S=0`),
+a hung remote start (the fault in the simulator, its release, an ordinary
+timeout and a late cable left alone, the other connector's start waited for,
+a changed or unreadable `ConnectionTimeOut`, a release interrupted by the box
+or by a gateway restart made good, somebody else's `Inoperative` kept),
 the admission window (unknown ids admitted with the spam limits, the
 deadline, close, a moved end, a restart, claimed-only under `closed`),
 `superseded` (both addresses behind a simulated proxy, the key presented,
@@ -856,6 +909,11 @@ handshake headers (an `X-Forwarded-For` plays a box behind a proxy). Env: `SIMBO
 `TriggerMessage(MeterValues)` makes it send one `MeterValues` (context
 `Trigger`) for the requested connector; `SimBoxConfig.feature_profiles` sets
 `SupportedFeatureProfiles` (drop `RemoteTrigger` to model a box without it).
+A remote start on an empty connector plugs a car in; with
+`SIMBOX_AUTO_PLUG=false` the connector waits in `Preparing` for a `plug`
+until `ConnectionTimeOut` instead, with the Aura's fault that a second start
+hangs the first (`SimBoxConfig.one_start_timer`). `ChangeAvailability` works
+per connector and for the whole box, and is kept across reconnects.
 Its `MaxChargingProfilesInstalled` behaviour (Rejected beyond the limit) is an
 assumption; the real boxes have not been driven to 24.
 
@@ -914,7 +972,7 @@ ocpp_rest/
   config.py       Settings from env
   sim.py          --sim: scenario file, in-process simulated boxes
   simbox.py       simulated charge point (importable)
-  migrations/     0001_initial.sql (SQLite)
+  migrations/     the SQLite schema, 000N_name.sql
 openapi.yaml      the contract: OpenAPI 3.1 for the REST API and event log (tests/test_openapi.py holds it to the code)
 tools/simbox.py   command-line entry for the simulator
 examples/sim.yaml example scenario
@@ -955,7 +1013,9 @@ station (`LOGBOOK.md`):
   over OCPP, 2026-10-21, over `wss://` through the public endpoint and its
   TLS proxy.
 
-Not yet run against hardware: `UnlockConnector`, the safety net on a Dawn,
+Not yet run against hardware: the release of a hung remote start by the
+gateway (2026-12-16; the two calls were tried by hand on an Aura, see "What
+the hardware taught us"), `UnlockConnector`, the safety net on a Dawn,
 and long sessions (hours of the safety-net refresh re-issuing the same
 profile id). Known limits: `Idempotency-Key` is logged, not enforced;
 `GET /transactions/{id}` can be ambiguous for ids learned from two different

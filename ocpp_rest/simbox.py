@@ -33,6 +33,13 @@ it reproduces (underlag §1-§3, §8):
     Rejected (ASSUMPTION -- untested on hardware, underlag §7.4)
   * AuthorizeRemoteTxRequests: RemoteStartTransaction triggers Authorize
     before StartTransaction, as on Aura
+  * one timer for remote starts waiting for a cable (auto_plug off), shared
+    by the connectors: a second start within ConnectionTimeOut takes it over,
+    and the first connector stays in Preparing until ChangeAvailability
+    Inoperative + Operative, or a new remote start, frees it (measured on an
+    Aura 2026-12-16; that it is a shared timer is a guess). ASSUMPTIONS: a
+    cable in a hung connector starts the session, and Inoperative is kept
+    across a reboot
   * TriggerMessage(MeterValues) answers Accepted and then sends one
     MeterValues (context Trigger) for the requested connector, or for all
     of them without connectorId; it only reads, the energy register advances
@@ -132,7 +139,12 @@ class SimBoxConfig:
     meter_interval: float = 5.0
     ctl_host: str = "127.0.0.1"
     ctl_port: int | None = 9100          # None = no control API, 0 = random
-    auto_plug: bool = True               # RemoteStart on an empty connector plugs a car in
+    # RemoteStart on an empty connector plugs a car in. False: as the real box,
+    # Preparing until a cable comes (plug) or ConnectionTimeOut has passed.
+    auto_plug: bool = True
+    connection_timeout: int = 180        # ConnectionTimeOut until ChangeConfiguration changes it
+    one_start_timer: bool = True         # the Aura fault; False = a timer per connector
+    reject_availability: bool = False    # answer every ChangeAvailability with Rejected
     vendor: str = "Charge Amps"
     model: str = "AURA"
     firmware: str = "155-sim"
@@ -221,6 +233,8 @@ class Connector:
         self.tx_id: int | None = None
         self.id_tag: str | None = None
         self.plugged = False
+        self.inoperative = False
+        self.waiting_tag: str | None = None      # remote start accepted, no cable yet
         self.car = Car()
         self.energy_wh = 24_475_000.0 + n * 1000
         self.session_start_wh: float | None = None
@@ -296,11 +310,12 @@ class SimBox(BaseChargePoint):
     @on(Action.remote_start_transaction)
     async def on_remote_start(self, id_tag, connector_id=None, **kw):
         c = self.runner.connectors.get(connector_id or 1)
-        if c is None or c.tx_id is not None:
+        if c is None or c.tx_id is not None or c.inoperative:
             return call_result.RemoteStartTransaction(status="Rejected")
         if not c.plugged:
             if not self.cfg.auto_plug:
-                return call_result.RemoteStartTransaction(status="Rejected")
+                self.runner.wait_for_cable(c, id_tag, float(self.configuration()["ConnectionTimeOut"]))
+                return call_result.RemoteStartTransaction(status="Accepted")
             c.plugged = True
         asyncio.create_task(self.runner.start_session(c, id_tag))
         return call_result.RemoteStartTransaction(status="Accepted")
@@ -312,6 +327,21 @@ class SimBox(BaseChargePoint):
                 asyncio.create_task(self.runner.stop_session(c, "Remote"))
                 return call_result.RemoteStopTransaction(status="Accepted")
         return call_result.RemoteStopTransaction(status="Rejected")
+
+    @on(Action.change_availability)
+    async def on_change_availability(self, connector_id, type, **kw):
+        r = self.runner
+        targets = [c for c in r.connectors.values() if connector_id in (0, c.n)]
+        if not targets or self.cfg.reject_availability:
+            return call_result.ChangeAvailability(status="Rejected")
+        r.availability_received.append((connector_id, type))
+        for c in targets:
+            c.inoperative = type == "Inoperative"
+            if c.inoperative:
+                c.waiting_tag = None
+        asyncio.create_task(r.show_availability(targets))
+        scheduled = type == "Inoperative" and any(c.tx_id is not None for c in targets)
+        return call_result.ChangeAvailability(status="Scheduled" if scheduled else "Accepted")
 
     @on(Action.set_charging_profile)
     async def on_set_charging_profile(self, connector_id, cs_charging_profiles, **kw):
@@ -385,7 +415,7 @@ class SimBox(BaseChargePoint):
             "ACPhaseSwitchingSupported": "true",
             "MeterValueSampleInterval": str(int(cfg.meter_interval)),
             "AuthorizeRemoteTxRequests": "true",
-            "ConnectionTimeOut": "180",
+            "ConnectionTimeOut": str(cfg.connection_timeout),
             "HeartbeatInterval": str(self.runner.heartbeat_interval),
             "InstallationCurrent": "0.63," + ",".join(f"{n}.32" for n in range(1, cfg.connectors + 1)),
             "InstallationOfflineCurrent": ",".join(f"{n}.32" for n in range(1, cfg.connectors + 1)),
@@ -501,6 +531,8 @@ class SimBoxRunner:
         self.received_calls: list[str] = []
         self.meter_values_sent = 0
         self.triggers_received = 0
+        self.availability_received: list[tuple[int, str]] = []
+        self._cable_timers: dict[int, asyncio.Task] = {}      # connector, or 0 when shared
         self.key_after_reboot: str | None = None
 
     # --- lifecycle ----------------------------------------------------------
@@ -520,9 +552,10 @@ class SimBoxRunner:
                 await self.box._connection.close()
             except Exception:  # noqa: BLE001
                 pass
-        for t in self._tasks:
+        tasks = [*self._tasks, *self._cable_timers.values()]
+        for t in tasks:
             t.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         if self._ctl_runner is not None:
             await self._ctl_runner.cleanup()
 
@@ -703,6 +736,35 @@ class SimBoxRunner:
             await self.box.call(call.StatusNotification(
                 connector_id=c.n, error_code="NoError", status=status))
 
+    async def _show(self, c: Connector, status: str) -> None:
+        """set_status from a task of its own: the link may go at any time."""
+        try:
+            await self.set_status(c, status)
+        except Exception as e:  # noqa: BLE001
+            log.info("connector %s: StatusNotification failed: %s", c.n, e)
+
+    def wait_for_cable(self, c: Connector, id_tag: str, timeout: float) -> None:
+        c.waiting_tag = id_tag
+        asyncio.create_task(self._show(c, "Preparing"))
+        n = 0 if self.cfg.one_start_timer else c.n
+        if n in self._cable_timers:
+            self._cable_timers[n].cancel()       # the fault: it may be the other connector's
+        self._cable_timers[n] = asyncio.create_task(self._cable_timeout(c, timeout))
+
+    async def _cable_timeout(self, c: Connector, timeout: float) -> None:
+        await asyncio.sleep(timeout)
+        if c.waiting_tag is not None:
+            c.waiting_tag = None
+            await self._show(c, "Available")
+
+    async def show_availability(self, connectors: list[Connector]) -> None:
+        await asyncio.sleep(0.05)                # the .conf goes first
+        for c in connectors:
+            if c.inoperative and c.tx_id is None:
+                await self._show(c, "Unavailable")
+            elif not c.inoperative and c.status == "Unavailable":
+                await self._show(c, "Preparing" if c.plugged else "Available")
+
     async def start_session(self, c: Connector, id_tag: str) -> None:
         box = self.box
         if box is None or c.tx_id is not None:
@@ -750,12 +812,13 @@ class SimBoxRunner:
         log.info("connector %s: transaction %s stopped (%s)", c.n, tx, reason)
         await self.set_status(c, "Finishing")
         await asyncio.sleep(self.cfg.finishing_delay)
-        await self.set_status(c, "Available")
+        await self.set_status(c, "Unavailable" if c.inoperative else "Available")
 
     async def plug(self, connector: int, id_tag: str | None = None) -> dict:
         c = self.connectors[connector]
         c.plugged = True
-        if c.tx_id is None:
+        if c.tx_id is None and not c.inoperative:
+            id_tag, c.waiting_tag = id_tag or c.waiting_tag, None
             await self.set_status(c, "Preparing")
             if id_tag:
                 asyncio.create_task(self.start_session(c, id_tag))
@@ -766,7 +829,7 @@ class SimBoxRunner:
         if c.tx_id is not None:
             await self.stop_session(c, "EVDisconnected")
         c.plugged = False
-        await self.set_status(c, "Available")
+        await self.set_status(c, "Unavailable" if c.inoperative else "Available")
         return self.connector_state(c)
 
     def set_car(self, connector: int, max_amps=None, phases=None, full_after_wh=_KEEP) -> dict:

@@ -122,6 +122,8 @@ def test_settings_from_env_and_validation():
     d = Settings.from_env({})
     assert (d.safety_window_s, d.refresh_interval_s) == (900, 600.0) and d.wire_log_dir == "./wire"
     assert d.meter_trigger_delay_s == 20.0
+    assert d.hung_start_margin_s == 30.0
+    assert Settings.from_env({"HUNG_START_MARGIN_S": "0"}).hung_start_margin_s == 0
     assert d.admission_window_max_s == 3600
     assert Settings.from_env({"OCPP_ADMISSION_WINDOW_MAX_S": "900"}).admission_window_max_s == 900
     assert Settings.from_env({"METER_TRIGGER_DELAY_S": "0"}).meter_trigger_delay_s == 0
