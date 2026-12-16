@@ -70,7 +70,7 @@ async def _main(settings: Settings) -> None:
 def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="ocpp-rest", description="OCPP 1.6J <-> REST gateway. Configuration is environment "
-        "variables (see README and .env.example).")
+        "variables (see docs/configuration.md and .env.example).")
     p.add_argument("--sim", metavar="SCENARIO", default=None,
                    help="run the simulated boxes of a scenario file in-process and mount /sim "
                         "(env OCPP_REST_SIM)")

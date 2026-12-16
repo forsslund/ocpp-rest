@@ -2,13 +2,9 @@
 # /docs (web/docs.html, Swagger UI vendored in web/vendor/) with openapi.yaml
 # of main next to it. No build step: the files are copied.
 #
-# NOT IN USE YET. The repository is private, and the job below is skipped
-# for as long as it is (the `if:`), so nothing is built or published.
-# At the public release, switch it on (README, "Rendered documentation"):
-#   1. Settings -> Pages -> Build and deployment -> Source: "GitHub Actions".
-#   2. Actions -> pages -> "Run workflow" on main, once.
-# After that it publishes by itself whenever the spec or the page changes
-# on main.
+# Switched on once, under Settings -> Pages -> Source: "GitHub Actions"
+# (docs/api.md, "Rendered documentation"). The job is skipped in a private
+# repository.
 name: pages
 
 on:

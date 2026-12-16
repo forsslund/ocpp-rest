@@ -1,7 +1,7 @@
 """Replay tests: recorded traffic fed through the message router with a fake
 connection; assertions on the resulting state and events.
 
-Two kinds of fixtures live in tests/fixtures/ (copied from ../logs):
+Two kinds of fixtures live in tests/fixtures/:
 
 * `wire-20260826.jsonl` -- a real wire log (`{"ts","cp","dir","msg"}`) from
   the lab CSMS. It holds the *fake* boxes of that day (FAKE-6, LIVENESS-TEST,
@@ -382,8 +382,8 @@ async def test_aura_two_learned_transactions_resend_and_recovery(gw):
 
 
 async def test_dawn_single_phase_switch(gw):
-    # Dawn had lost the lab server's memory of tx 1 but kept sending it
-    # (underlag §6.10); the lab asked for 16 A single-phase.
+    # The server had lost its memory of tx 1 but Dawn kept sending it; the
+    # lab asked for 16 A single-phase.
     t0 = parse_ts("2026-08-26T13:00:00+00:00")
     await gw.store.set_desired(DAWN, 1, amps=16, phases=1, ttl_s=None, expires_at=None,
                                set_by="lab", reason="phase test", now=t0)

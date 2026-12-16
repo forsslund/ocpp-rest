@@ -52,7 +52,7 @@ class RemoteStart:
 @dataclass
 class CpState:
     """What we know about a charge point, keyed on its id. Survives reconnects
-    (underlag §6.10: state must hang on the id, not the connection)."""
+    (state must hang on the id, not the connection)."""
     id: str
     boot: dict | None = None
     capabilities: dict = field(default_factory=dict)
@@ -69,8 +69,7 @@ class CpState:
 
     def max_stack_level(self) -> int:
         """ChargeProfileMaxStackLevel from the box (Aura 7, Dawn 32). Highest
-        stackLevel wins, and a profile somebody left on the transaction (the
-        lab left stackLevel 4 in Dawn) silently shadows ours otherwise -- the
+        stackLevel wins, and a profile somebody left on the transaction (seen on a Dawn) silently shadows ours otherwise -- the
         box answers Accepted and carries on. Fallback is Aura's, the lowest seen."""
         return self._cap_int("ChargeProfileMaxStackLevel", 7)
 
@@ -190,13 +189,13 @@ class Gateway:
             self._last_touch[cp_id] = mono
             await self.store.touch_chargepoint(cp_id, self.now())
 
-    # --- admission (§4.2) ---------------------------------------------------
+    # --- admission ---------------------------------------------------
 
     async def admit(self, cp_id: str, remote_address, path: str,
                     auth_header: str | None) -> tuple[int, str] | None:
         """None = accept the handshake; else (http_status, text) to reject.
 
-        Open by default (§4.2): an unknown id gets a row with claimed=false and
+        Open by default: an unknown id gets a row with claimed=false and
         is observed; somebody claims it later with PUT. The installer's only
         job is the right wss:// address, and "has my box even tried to
         connect?" is answered by GET /chargers?claimed=false, never by an
@@ -328,7 +327,7 @@ class Gateway:
 
     async def unregister(self, cp, reason) -> None:
         # Clean up per connection, not per id: a stale socket's cleanup must
-        # never remove a newer live connection (underlag §8).
+        # never remove a newer live connection.
         cp.gone.set()
         if self.connections.get(cp.id) is cp:
             del self.connections[cp.id]
@@ -353,8 +352,7 @@ class Gateway:
 
     async def call(self, cp, payload) -> dict:
         """Send one call and return the response as a dict. At most one
-        outstanding call per charge point (Aura serialisation, §4.1 guarantee
-        10). A CALLERROR from the box becomes a GatewayError -- quirks must
+        outstanding call per charge point (Aura serialisation). A CALLERROR from the box becomes a GatewayError -- quirks must
         show, never be swallowed (suppress=False).
 
         A call whose connection closes or is superseded fails at once (409):
@@ -440,18 +438,18 @@ class Gateway:
 
     def build_tx_profile(self, connector_id: int, transaction_id: int, amps: float, phases: int,
                          stack_level: int, max_periods: int, now: datetime) -> tuple[dict, int | None]:
-        """The only form that works on Aura fw 155 (underlag §1): TxProfile +
+        """The only form that works on Aura fw 155 (docs/hardware.md): TxProfile +
         transactionId, per outlet. The profile id is reused per outlet so a
-        new limit *replaces* instead of stacking (§6.5 -- verified on both
-        Aura and Dawn 2026-08-26). stackLevel must be the box's max (§6.5b).
+        new limit *replaces* instead of stacking (verified on both
+        Aura and Dawn). stackLevel must be the box's max.
 
-        With the safety net on, the schedule has two periods (underlag §7.1):
+        With the safety net on, the schedule has two periods:
         the desired limit for SAFETY_WINDOW_S, then the fallback forever. The
         box ticks the schedule itself, so if ocpp-rest dies the car drops to
         the fallback without anyone alive to order it. `Absolute` with
         startSchedule=now so every re-issue restarts the window (a Relative
-        schedule would count from the transaction start). UNVERIFIED ON
-        HARDWARE -- see README.
+        schedule would count from the transaction start). Verified on an
+        Aura, not on a Dawn (docs/behaviour.md, "The safety net").
         """
         s = self.settings
         periods = [{"startPeriod": 0, "limit": amps, "numberPhases": phases}]
@@ -485,8 +483,7 @@ class Gateway:
         profile (same transaction, amps, phases, stack level and safety
         window, and it answered Accepted); the issued row is returned with
         `unchanged: True`. Every SetChargingProfile costs energy on Aura fw
-        155: the session flaps Charging <-> SuspendedEVSE for ~6 s (lab,
-        2026-09-02: ~25 % of the energy lost). Only the
+        155: the session flaps Charging <-> SuspendedEVSE for ~6 s. Only the
         safety-net refresh and the divergence re-send force a re-send.
 
         `only_if_due` is the refresh's: it decided before it had the lock,
@@ -634,7 +631,7 @@ class Gateway:
         return out
 
     async def expire_limits(self) -> int:
-        """Desired limits past their TTL revert to the default (§4.1 guarantee 2)."""
+        """Desired limits past their TTL revert to the default."""
         n = 0
         for d in await self.store.expired_desired(self.now()):
             cp_id, connector_id = d["chargepoint_id"], d["connector_id"]
@@ -662,7 +659,7 @@ class Gateway:
 
     async def refresh_profiles(self) -> int:
         """Re-issue active profiles so the box's dead-man window never runs
-        out while we are alive (§4.1 guarantee 3). This is the only periodic
+        out while we are alive. This is the only periodic
         re-send. A profile is due when it would be older than
         REFRESH_INTERVAL_S at the next check, or when its last send was not
         Accepted; one sent recently (a limit change) is left alone, so a
@@ -888,7 +885,7 @@ class Gateway:
                                          now=self.now())
         # Aura has AuthorizeRemoteTxRequests: true, so the box will ask us to
         # authorize this tag before StartTransaction. Accept it for a while so
-        # curl debugging works without pushing an authorization first (§4.3).
+        # curl debugging works without pushing an authorization first.
         self._recent_tags[id_tag] = time.monotonic() + self.settings.remote_start_grace_s
         args = {"id_tag": id_tag, "connector_id": connector_id}
         r = await self._start_command(cp, call.RemoteStartTransaction(**args), args, caller)
@@ -913,8 +910,7 @@ class Gateway:
         return {"status": r.get("status")}
 
     async def raw(self, cp_id: str, action: str, kwargs: dict, caller: str = "rest") -> dict:
-        """Any ocpp.v16.call class with its kwargs. The lab's admin API,
-        preserved: it is what made the discoveries possible without restarts."""
+        """Any ocpp.v16.call class with its kwargs. For debugging, and for finding out what a box really does."""
         cp = await self.require_connection(cp_id)
         cls = getattr(call, action, None)
         if cls is None or not isinstance(cls, type):
@@ -954,7 +950,7 @@ class Gateway:
                 "created_at": row.get("created_at"), "updated_at": row.get("updated_at")}
 
     async def put_chargepoint(self, cp_id: str, body: dict) -> dict:
-        """Upsert admission. This is also the *claim* (§4.2): core is the only
+        """Upsert admission. This is also the *claim*: LeanCPMS is the only
         caller, so any PUT flips claimed to true."""
         kwargs: dict = {}
         if "name" in body:
@@ -1149,7 +1145,7 @@ class Gateway:
         if cp is not None:
             await cp.close(reason)
 
-    # --- authorization (§4.3) -----------------------------------------------
+    # --- authorization -----------------------------------------------
 
     async def authorize(self, cp_id: str, id_tag: str, source: str) -> tuple[str, dict]:
         row = None
@@ -1195,7 +1191,7 @@ class Gateway:
             id_tag, expires_at=expires_at, chargepoint_ids=cps,
             parent_id_tag=body.get("parent_id_tag"), note=body.get("note"), now=self.now())
 
-    # --- verification (§4.1 guarantees 6 and 7) -----------------------------
+    # --- verification -----------------------------
 
     async def verify_sample(self, cp_id: str, connector_id: int) -> dict:
         st = self.state_for(cp_id)
@@ -1220,7 +1216,7 @@ class Gateway:
                 vs.streak = 0
                 if vs.resends == 0:
                     # Re-send once: a lost profile comes back, a nearly full
-                    # car does not. That is the separator (§4.1 guarantee 6).
+                    # car does not. That is the separator.
                     vs.resends = 1
                     log.info("%s connector %s: %s for %s samples -- re-sending the profile once",
                              cp_id, connector_id, v["verdict"], self.settings.divergence_samples)
@@ -1280,7 +1276,7 @@ class Gateway:
             log.info("wire log: deleted %s files older than %s days", n, self.settings.wire_log_retention_days)
         return n
 
-    # --- snapshots for REST (§4.4) ------------------------------------------
+    # --- snapshots for REST ------------------------------------------
 
     @staticmethod
     def _desired_json(d: dict | None) -> dict | None:
@@ -1333,7 +1329,7 @@ class Gateway:
         cp_id = row["id"]
         cp = self.connections.get(cp_id)
         # Hydrating pulls the last known connectors from the database, so an
-        # offline box does not show connectors: [] (§4.4).
+        # offline box does not show connectors: [].
         st = await self.hydrate_state(cp_id)
         boot = (st.boot if st and st.boot else row.get("boot")) or None
         caps = (st.capabilities if st and st.capabilities else row.get("capabilities")) or {}

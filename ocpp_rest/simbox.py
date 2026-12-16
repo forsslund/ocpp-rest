@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Simulated ChargeAmps-like charge point that behaves as the lab showed.
+"""Simulated ChargeAmps-like charge point that behaves as the real boxes did.
 
     uv run python tools/simbox.py [cp_id] [ws-url]
     SIMBOX_CONNECTORS=2 SIMBOX_CTL_PORT=9100 uv run python tools/simbox.py SIM-1 ws://127.0.0.1:9000/OCPP16
@@ -9,14 +9,14 @@ scenario's worth of them inside the gateway (ocpp_rest/sim.py).
 
 The box keeps its state (transactions, profiles, energy counters) across
 reconnects, like the real thing; only the websocket is new. Verified quirks
-it reproduces (underlag §1-§3, §8):
+it reproduces (docs/hardware.md):
 
   * without a TxProfile the car charges at 6 A (pilot minimum)
   * only a TxProfile with the *matching transactionId* on the *connector*
     takes effect; TxDefaultProfile, connector 0 and wrong tx are accepted and
     ignored
   * highest stackLevel wins among installed profiles for the transaction
-    (the Dawn shadowing found on 2026-08-26); same profile id replaces
+    (the Dawn shadowing seen on hardware); same profile id replaces
   * numberPhases switches between 1 and 3 phases mid-session
   * profiles die with their transaction
   * GetCompositeSchedule -> CALLERROR NotSupported
@@ -30,7 +30,7 @@ it reproduces (underlag §1-§3, §8):
     startSchedule, Relative ones from installation (the transaction start
     is unknown to a fresh connection).
   * MaxChargingProfilesInstalled: a new profile id beyond the limit is
-    Rejected (ASSUMPTION -- untested on hardware, underlag §7.4)
+    Rejected (ASSUMPTION -- untested on hardware)
   * AuthorizeRemoteTxRequests: RemoteStartTransaction triggers Authorize
     before StartTransaction, as on Aura
   * one timer for remote starts waiting for a cable (auto_plug off), shared
@@ -442,7 +442,7 @@ class SimBox(BaseChargePoint):
         if key == "AuthorizationKey":
             return self.change_authorization_key(value)
         # Accepted, stored, readable back -- and, like the real box for three
-        # of four "obvious" keys, without any effect (underlag §2).
+        # of four "obvious" keys, without any effect.
         self.runner.config_overrides[key] = value
         return call_result.ChangeConfiguration(status="Accepted")
 
@@ -806,7 +806,7 @@ class SimBoxRunner:
         except Exception as e:  # noqa: BLE001
             log.info("connector %s: StopTransaction failed: %s", c.n, e)
         c.tx_id, c.id_tag, c.session_start_wh = None, None, None
-        # The profile dies with its transaction (underlag §1).
+        # The profile dies with its transaction.
         self.profiles = {pid: p for pid, p in self.profiles.items()
                          if not (p.purpose == "TxProfile" and p.connector == c.n)}
         log.info("connector %s: transaction %s stopped (%s)", c.n, tx, reason)

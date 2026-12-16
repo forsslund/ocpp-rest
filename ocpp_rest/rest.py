@@ -1,4 +1,4 @@
-"""The REST API (ARCHITECTURE §4.3). aiohttp, same event loop as the OCPP
+"""The REST API (openapi.yaml is the contract). aiohttp, same event loop as the OCPP
 server. Errors are `{"error": "..."}` with 4xx/5xx; a CALLERROR from the box
 is 502 with the box's error text.
 """
@@ -103,7 +103,7 @@ def make_app(gw: Gateway, sim=None) -> web.Application:
                 return json_error("unauthorized", 401)
         idem = request.headers.get("Idempotency-Key")
         if idem:
-            # Accepted and logged, not enforced in v0.2 (ARCHITECTURE §6.1).
+            # Accepted and logged, not enforced yet.
             log.info("%s %s Idempotency-Key=%s", request.method, request.path, idem)
         return await handler(request)
 

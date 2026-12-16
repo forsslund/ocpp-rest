@@ -1,5 +1,5 @@
 // pm2 configuration for the gateway alone (bare-metal alternative to systemd).
-// storboxen runs it from leancpms/deploy/ecosystem.config.js instead.
+//
 //   cd ocpp-rest && uv sync
 //   pm2 start ecosystem.config.js && pm2 save      (first time)
 //   pm2 logs ocpp-rest

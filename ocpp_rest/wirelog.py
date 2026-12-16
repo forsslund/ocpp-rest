@@ -1,4 +1,4 @@
-"""The raw wire log as files (architecture §4.3): every OCPP message, both
+"""The raw wire log as files: every OCPP message, both
 directions, as sent or received, in
 
     <WIRE_LOG_DIR>/<chargepoint>/<YYYY-MM-DD>.jsonl      (UTC date)

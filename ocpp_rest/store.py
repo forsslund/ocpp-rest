@@ -1,7 +1,7 @@
 """All SQL in one place (SQLite). Rows are plain dicts with Python values
 (db.py converts timestamps, booleans and JSON at the boundary); the REST
 layer serialises them directly, so column names match the API shapes in
-ARCHITECTURE §4.4-4.6 where they overlap.
+openapi.yaml where they overlap.
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ class Store:
     async def upsert_chargepoint(self, cp_id: str, now: datetime, *, name=_UNSET,
                                  allowed=_UNSET, auth_key_hash=_UNSET) -> dict:
         """Insert or update from PUT /chargers/{id}; fields left unset keep
-        their stored value. A PUT is the claim (§4.2): claimed is always set.
+        their stored value. A PUT is the claim: claimed is always set.
         Setting auth_key_hash drops a pending key."""
         return await self.db.fetchone(
             """

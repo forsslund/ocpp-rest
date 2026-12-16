@@ -1,7 +1,6 @@
 """The verification loop: compare what we asked for with what MeterValues show.
 
-Per the lab notes (underlag §6.4, §6.7) this is what replaces a quirk
-framework: a box answering Accepted means nothing. A profile can vanish
+This is what replaces a quirk framework (docs/hardware.md): a box answering Accepted means nothing. A profile can vanish
 without notice, a car can taper off because it is nearly full, firmware can
 have been updated overnight. All three look identical in the meter data and
 can only be told apart against what we requested.
@@ -81,7 +80,7 @@ def verify(issued: dict | None, meter: dict | None) -> dict:
 def parse_meter_values(meter_value: list) -> dict:
     """Extract what we care about from a MeterValues call (latest sample).
 
-    `raw` keeps every sampledValue dict exactly as received -- PRD §3.6: raw
+    `raw` keeps every sampledValue dict exactly as received -- raw
     register readings are stored untouched so certified metering can be added
     later without re-architecting.
     """

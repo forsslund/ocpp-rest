@@ -1,6 +1,6 @@
 """SQLite access: one connection, one thread, and the migration runner.
 
-ocpp-rest is one process with one writer (architecture §4.3), so the database
+ocpp-rest is one process with one writer, so the database
 is a single SQLite file in WAL mode. Every statement runs on one dedicated
 worker thread, which keeps blocking I/O off the event loop and serialises
 all access without locks of our own. WAL lets `sqlite3` on the command line
