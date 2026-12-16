@@ -106,8 +106,8 @@ welcome.
 
 Known limits:
 
-- `UnlockConnector`, and the safety net on a Dawn, have not been run on
-  hardware.
+- `UnlockConnector`, the safety net on a Dawn, and the automatic release of a
+  hung connector have not been run on hardware.
 - `Idempotency-Key` is logged, not enforced.
 - `GET /transactions/{id}` can be ambiguous for ids learned from two
   different boxes (use `?chargepoint_id=`).

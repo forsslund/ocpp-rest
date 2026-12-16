@@ -20,11 +20,16 @@ What these boxes do, and the gateway is built around:
   `MeterValues`. Dawn also skips `BootNotification`.
 - **A dead 4G connection can look open for many minutes.** Liveness is the
   age of the last message.
+- **Two remote starts can hang an Aura connector.** If the second connector is
+  started within `ConnectionTimeOut` of the first and no cable is plugged in,
+  the first stays in `Preparing`. The gateway
+  [releases it](behaviour.md#hung-remote-starts).
 - **Phases are in the box's own order.** If the installer rotated them, the
   box's L1 is another phase in the building.
 - **Aura wants `AuthorizationKey` hex-encoded.** `auth/rotate` does that.
 
-Not tried on hardware: `UnlockConnector`, and the safety net on a Dawn.
+Not tried on hardware: `UnlockConnector`, the safety net on a Dawn, and the
+gateway's own release of a hung connector (the two calls were tried by hand).
 
 To find out what another box does, send it any OCPP call with
 `POST /chargers/{id}/ocpp/{Action}` and read the traffic in `/wire`.

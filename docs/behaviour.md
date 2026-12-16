@@ -34,6 +34,23 @@ Until then, count it at its last limit when you share out current.
 A shorter window reacts faster but needs more frequent renewals, and each
 one pauses an Aura for about 6 s.
 
+## Hung remote starts
+
+A box can leave a connector in `Preparing` for good after a remote start that
+got no cable (see [hardware.md](hardware.md)). When `ConnectionTimeOut` plus
+`HUNG_START_MARGIN_S` has passed, the gateway sends `ChangeAvailability`
+`Inoperative` and a second later `Operative`. The connector shows
+`Unavailable` for a moment, and both calls are `command` events with
+`caller: "ocpp-rest"`.
+
+- It waits while another remote start on the same box is within its time, and
+  does nothing if `ConnectionTimeOut` cannot be read.
+- It tries once per start. Starts are kept in memory, so one that was pending
+  when the gateway restarted is not followed up.
+- A connector is not left `Inoperative`: `Operative` is sent again until the
+  box accepts it, also after a restart.
+- An `Inoperative` you send yourself is respected.
+
 ## Database and files
 
 State is one SQLite file (`DATABASE_PATH`), migrated at startup. Read it

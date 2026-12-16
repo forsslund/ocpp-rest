@@ -1,7 +1,7 @@
 # Development
 
 ```bash
-uv run pytest            # about a minute; needs nothing but uv
+uv run pytest            # about two minutes; needs nothing but uv
 ```
 
 The tests start the gateway in-process and drive it with the simulator over

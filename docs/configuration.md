@@ -23,11 +23,12 @@ Environment variables, all optional. `.env.example` lists them with the defaults
 | `SAFETY_FALLBACK_AMPS` / `SAFETY_FALLBACK_PHASES` | `6` / `1` | second period, forever |
 | `REFRESH_INTERVAL_S` | `600` | re-issue an active profile when it is this old; must be `< SAFETY_WINDOW_S` (checked every quarter of it) |
 | `METER_TRIGGER_DELAY_S` | `20` | after a changed limit is `Accepted` on a running transaction, send `TriggerMessage(MeterValues)` for that connector this many seconds later (the car has ramped by then); `0` = never. Only to boxes whose `SupportedFeatureProfiles` include `RemoteTrigger`; a refresh of an unchanged, already `Accepted` limit never triggers |
+| `HUNG_START_MARGIN_S` | `30` | a connector still `Preparing` without a transaction this many seconds after the box's `ConnectionTimeOut` has passed for a remote start is released (see [behaviour.md](behaviour.md#hung-remote-starts)); `0` = never |
 | `DIVERGENCE_SAMPLES` | `3` | consecutive `under`/`phase_mismatch` samples before the one re-send, and again before `limit_divergence` |
 | `HEARTBEAT_INTERVAL_S` | `60` | sent in `BootNotification.conf`; `responsive` = last message younger than 2× this |
 | `CALL_TIMEOUT` | `60` | seconds to wait for a box to answer a call |
 | `CAPABILITIES_DELAY_S` | `5` | read `GetConfiguration` this long after a connect without `BootNotification` |
-| `EXPIRY_CHECK_INTERVAL_S` | `5` | TTL sweep interval |
+| `EXPIRY_CHECK_INTERVAL_S` | `5` | TTL sweep interval; also how often pending keys and hung remote starts are looked at |
 | `WIRE_LOG_RETENTION_DAYS` | `90` | wire log day files older than this are deleted hourly |
 | `REMOTE_START_GRACE_S` | `120` | an `id_tag` used in a REST start is auto-accepted this long |
 | `AUTH_KEY_CLOSE_AFTER_S` | `30` | after `auth/rotate`, a box still on its old connection this long is disconnected so it reconnects with the new key |
