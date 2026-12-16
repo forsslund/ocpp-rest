@@ -25,7 +25,7 @@ info:
       `--sim`.
 servers:
   - url: http://127.0.0.1:8080
-    description: Default `REST_HOST`/`REST_PORT`. Behind a reverse proxy the REST API is often mounted under a prefix such as `/api/`.
+    description: Default address of a local gateway
 security:
   - bearerAuth: []
 tags:
@@ -34,7 +34,7 @@ tags:
   - name: docs
     description: This document, and a page that renders it. Static files, read-only, public (no bearer key).
   - name: admission
-    description: Open/closed admission and the admission window (README, "Admission window").
+    description: Open/closed admission and the admission window (`docs/admission.md`, "Admission window").
   - name: chargers
     description: Charge points, claiming, keys over OCPP.
   - name: connectors
@@ -485,8 +485,8 @@ paths:
       description: |
         Generates a key (20 ASCII letters and digits), stores its hash as
         pending and sends `ChangeConfiguration(AuthorizationKey, hex(key))`.
-        The key is never returned. See README, "Keys over OCPP", and the
-        `auth_key` event. If the call to the box fails (CALLERROR, timeout, or
+        The key is never returned. See `docs/admission.md`, "Keys over OCPP",
+        and the `auth_key` event. If the call to the box fails (CALLERROR, timeout, or
         the connection closing during the call) the response is that
         `502`/`504`/`409` error; the key then stays pending and
         the `auth_key {change: "pending"}` event carries
