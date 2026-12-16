@@ -2367,10 +2367,13 @@ components:
     CommandEvent:
       description: |
         Every REST-initiated OCPP call (start/stop/unlock/raw, and the
-        `ChangeConfiguration` of `auth/rotate`), and the gateway's own
-        `TriggerMessage(MeterValues)` after a limit change (`caller:
-        "ocpp-rest"`, with `connector_id` and `transaction_id`). Limits are
-        covered by `limit_sent`. An `AuthorizationKey` value in `args` is
+        `ChangeConfiguration` of `auth/rotate`), and the gateway's own calls
+        (`caller: "ocpp-rest"`): `TriggerMessage(MeterValues)` after a limit
+        change, with `connector_id` and `transaction_id`; and
+        `ChangeAvailability` `Inoperative` followed by `Operative`, with
+        `connector_id`, to release a connector the box has left in
+        `Preparing` after a remote start. Limits are covered by
+        `limit_sent`. An `AuthorizationKey` value in `args` is
         `"<redacted>"`.
       allOf:
         - $ref: '#/components/schemas/EventEnvelope'
