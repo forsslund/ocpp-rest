@@ -4,52 +4,25 @@ info:
   version: 0.3.0
   summary: OCPP 1.6J to REST gateway with an append-only event log.
   description: |
-    ocpp-rest's REST API and event log.
+    Start, stop and limit charging on OCPP 1.6J charge points over HTTP, and
+    follow what happens in the event log (`GET /events?since=`).
+    [Source code and getting started](https://github.com/forsslund/ocpp-rest).
 
-    **This file is the contract** with LeanCPMS and anyone else, for every
-    route, parameter, field, error and event type (decided 2026-10-22). The
-    README gives an overview and explains the behaviour behind it; where
-    the two seem to differ, this file is right. It describes the code as it
-    behaves, and `tests/test_openapi.py` fails when a route exists in the app
-    but not here (or the other way round), when an event type or its `data`
-    fields differ from `ocpp_rest/events.py`, or when real responses stop
-    matching the schemas below.
-
-    Conventions:
-
-    - Requests and responses are JSON, with the exceptions below. Errors
-      from the handlers are `{"error": "..."}`. A CALLERROR from the box is
-      `502` with the box's error text, a box that does not answer within
-      `CALL_TIMEOUT` is `504`, a known but disconnected box is `409`, an
-      unknown id is `404`.
-    - Not every response is JSON. Paths that match no route answer with
-      aiohttp's own plain-text `404: Not Found`, and a known path with the
-      wrong method with `405: Method Not Allowed` (also `text/plain`). `GET /`
-      is the HTML status page, and the documentation (tag `docs`) is HTML,
-      YAML, scripts and a stylesheet. Every `GET` also answers `HEAD`.
-    - `{id}` is the OCPP charge point id, `{n}` a connector number, 1 or
-      more (never 0); it is not checked against the box's connectors, except
-      on the `/sim` routes.
-    - A request body, where one is read, must be a JSON object or empty; an
-      empty body is `{}`. The `Content-Type` header is not checked.
-    - Timestamps are ISO 8601 in UTC (`2026-10-21T18:01:30.464502+00:00`),
-      except values passed through from the box as it sent them (noted).
-    - Optional headers on every request: `X-Caller` (recorded in `command`
-      and `admission` events, the default `set_by` of a limit) and
-      `Idempotency-Key` (accepted and logged, not yet enforced).
-    - Authentication: when `OCPP_REST_API_KEY` is set, every path except
-      `/health`, `/` and the documentation (`/docs`, its assets and
-      `/openapi.yaml`; `PUBLIC_PATHS` in `ocpp_rest/rest.py`) requires
-      `Authorization: Bearer <OCPP_REST_API_KEY>`, else `401
-      {"error": "unauthorized"}`; this check also runs before the 404/405
-      of unmatched paths. When the variable is unset there is no
-      authentication at all (the gateway warns at startup).
-    - The `/sim` paths (tag `sim`, `x-sim-only: true`) exist only when the
-      gateway runs with `--sim scenario.yaml` (or `OCPP_REST_SIM`); otherwise
-      they are plain-text 404.
-
-    The event log (`GET /events?since=`) is the primary integration
-    contract; see the `Event` schema.
+    - **Ids:** `{id}` is the charge point's OCPP id, `{n}` a connector number
+      from 1.
+    - **Format:** JSON in and out. An empty body counts as `{}`. Times are
+      ISO 8601 in UTC, except values passed through from the box.
+    - **Authentication:** `Authorization: Bearer <OCPP_REST_API_KEY>` on
+      everything except `/health`, `/` and the documentation. If the gateway
+      has no key configured, the API is open.
+    - **Errors:** `{"error": "..."}` with `401` wrong or missing key, `404`
+      unknown id, `409` box not connected, `502` the box answered with an
+      error, `504` the box did not answer. Unknown paths and wrong methods
+      give plain-text `404` and `405`.
+    - **Optional headers:** `X-Caller` is recorded in the event log.
+      `Idempotency-Key` is logged but not enforced yet.
+    - **Simulator:** the `/sim` paths exist only when the gateway runs with
+      `--sim`.
 servers:
   - url: http://127.0.0.1:8080
     description: Default `REST_HOST`/`REST_PORT`. Behind a reverse proxy the REST API is often mounted under a prefix such as `/api/`.
