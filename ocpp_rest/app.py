@@ -25,7 +25,7 @@ log = logging.getLogger("ocpp-rest")
 
 def cp_id_from_path(path: str) -> str:
     """'/OCPP16/SIM-AURA-6' -> 'SIM-AURA-6'. The box appends its own id to
-    the configured endpoint (docs/hardware.md, "Smaller things")."""
+    the configured endpoint."""
     p = (path or "").split("?", 1)[0].rstrip("/")
     return unquote(p.rsplit("/", 1)[-1]) if p else ""
 

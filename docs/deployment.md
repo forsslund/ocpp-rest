@@ -39,23 +39,16 @@ ocpp.example.com {
 }
 ```
 
-Set `OCPP_REST_API_KEY`, and give every claimed charge point a key once it
-is connected over `wss://` (Basic Auth over TLS, OCPP security profile 2):
-`POST /chargers/{id}/auth/rotate`, or `PUT {auth_key}` with the
-`AuthorizationKey` configured in the box. A box without a key is admitted on
-its id alone (profile 0) — fine while commissioning, not afterwards. Over
-plain `ws://` the key would cross the network in the clear. A public
-endpoint runs `open` by default; the two limits keep strangers to a bounded
-list of unclaimed rows, and `OCPP_ADMISSION=closed` is there if you want
-none at all. Once every real box is claimed, run `closed` and open an
-admission window (`POST /admission/open`) while commissioning a new one.
-`closed` refuses the unclaimed rows strangers created while the gateway ran
-`open` (`reason: "unclaimed"`), but they still count against
-`OCPP_MAX_UNCLAIMED` during a window and would be let in by one, so delete
-the ones you do not recognise (`GET /chargers?claimed=false`, `DELETE`) when
-you switch. Behind a proxy, set `TRUSTED_PROXIES` to its address: without
-it, every box has the proxy's address, the per-address limit counts them as
-one, and `superseded` cannot tell the old address from the new. Systemd or
-pm2 (`ecosystem.config.js`) keeps it running; the process is stateless apart
-from its SQLite file. Every restart costs the Auras ~3 minutes of reconnect
-backoff, so deploy rarely.
+Before it faces the internet:
+
+- Set `OCPP_REST_API_KEY`, and keep the REST API on your own network.
+- Set `TRUSTED_PROXIES` to the proxy's address, so the gateway sees the
+  boxes' real addresses.
+- Give every claimed box a key over `wss://`:
+  `POST /chargers/{id}/auth/rotate`.
+- Run `OCPP_ADMISSION=closed` once the boxes are claimed, and delete unclaimed
+  ones you do not recognise. Use an
+  [admission window](admission.md#admission-window) for new boxes.
+
+Keep it running with systemd or pm2 (`ecosystem.config.js`). A box can take
+a few minutes to reconnect after a restart.

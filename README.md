@@ -23,8 +23,8 @@ framework beyond aiohttp. Everything it knows can be inspected with `curl`,
 Charge points do not always do what they answer. The boxes this was built
 against accept several ways of setting a current limit, confirm them, and
 ignore all but one. ocpp-rest uses the one that works, compares every limit
-with the box's own meter readings, and tells you when they differ. What was
-measured is in [docs/hardware.md](docs/hardware.md).
+with the box's own meter readings, and tells you when they differ. See
+[docs/hardware.md](docs/hardware.md).
 
 It is deliberately small. It knows charge points, connectors and
 transactions, but not sites, fuses, users or prices, and it does not balance
@@ -90,7 +90,7 @@ since without `OCPP_REST_API_KEY` the REST API has no authentication.
 | [REST API and event log](docs/api.md) | overview, how to consume events, the `/docs` page ("Rendered documentation") |
 | [Admission, keys and authorization](docs/admission.md) | which boxes get in ("Admission window"), "Keys over OCPP", which tags may charge |
 | [What the gateway does on its own](docs/behaviour.md) | profiles, expiry, verification, "The safety net", storage |
-| [Hardware](docs/hardware.md) | what real boxes do, and how to test one |
+| [Hardware](docs/hardware.md) | tested boxes and how they behave |
 | [Simulator](docs/simulator.md) | "Sim mode" and the simulated box |
 | [Deployment](docs/deployment.md) | reverse proxy, TLS, keys |
 | [Development](docs/development.md) | tests and code layout |

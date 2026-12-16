@@ -4,7 +4,7 @@ Handlers do three things: answer the box per spec, update the gateway's
 picture of the world, and *learn* from the traffic. The last one is decisive:
 after a gateway restart the box reconnects without summarising anything, and
 the only thing that reveals a running transaction is the transactionId in
-MeterValues (docs/hardware.md, "After a reconnect").
+MeterValues (docs/hardware.md).
 
 Everything that must survive a reconnect lives in the gateway's per-id
 `CpState` and in the database, never on this object.
@@ -142,7 +142,7 @@ class ChargePoint(BaseChargePoint):
     @property
     def responsive(self) -> bool:
         # Dawn once hung with the websocket open and total silence for sixteen
-        # minutes. Connected is not the same as responsive (docs/hardware.md, "Dead connections").
+        # minutes. Connected is not the same as responsive.
         return self.silence() < self.gw.settings.heartbeat_interval_s * 2
 
     async def close(self, reason: str = "closed") -> None:
