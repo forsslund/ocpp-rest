@@ -1,22 +1,56 @@
 # ocpp-rest
 
-Control electric-vehicle charge points with `curl`. ocpp-rest is a gateway
-between OCPP 1.6J and REST: boxes connect to it over websocket, and you
-start, stop and limit charging over plain HTTP and follow what happens in an
-append-only event log.
+A REST gateway for building web applications on top of electric-vehicle
+charge points.
 
-```
-charge point ──ws://host:9000/OCPP16/<id>──▶ [ocpp-rest] ──http://127.0.0.1:8080──▶ your code / curl
-                                              │      │
-                               ocpp-rest.sqlite3    wire/<id>/<date>.jsonl
+Charge points speak OCPP, a protocol where each box keeps a websocket open to
+a server. ocpp-rest is that server, and gives your application ordinary HTTP
+and JSON instead. Use any language or framework with an HTTP client; no OCPP
+library is needed.
+
+Limit a charging session to 10 A on one phase:
+
+```http
+PUT /chargers/SIM-AURA-1/connectors/1/limit
+
+{"amps": 10, "phases": 1}
 ```
 
-One Python process, one SQLite file, no database server and no web
-framework beyond aiohttp. Everything it knows can be inspected with `curl`,
-`sqlite3` and `jq`.
+See what the car does, with `GET /chargers/SIM-AURA-1` (shortened):
+
+```json
+{
+  "id": "SIM-AURA-1",
+  "name": "Garage 1",
+  "connected": true,
+  "connectors": [
+    {
+      "connector": 1,
+      "status": "Charging",
+      "amps": {"L1": 9.3, "L2": 0.0, "L3": 0.0},
+      "power_w": 2185.5,
+      "energy_session_wh": 15,
+      "verification": {"verdict": "ok", "detail": "9.3 A of 10 A, 1 phase(s)"}
+    }
+  ]
+}
+```
+
+And follow everything that happens, in order, with `GET /events?since=25`:
+
+```json
+{"seq": 26, "event": "session_start", "chargepoint_id": "SIM-AURA-1", "connector_id": 1, "data": {"id_tag": "TEST", "...": "..."}}
+```
 
 **[API documentation](https://forsslund.github.io/ocpp-rest/)** ·
 [`openapi.yaml`](openapi.yaml) · or `/docs` on a running gateway
+
+```
+charge points ──OCPP 1.6J, websocket──▶ [ocpp-rest] ◀──REST, JSON── your application
+```
+
+It is one Python process with one SQLite file, and needs no database server.
+A built-in simulator lets you develop without a charge point.
 
 ## Why
 
@@ -61,7 +95,8 @@ uv sync
 uv run ocpp-rest --sim examples/sim.yaml
 ```
 
-In another terminal, claim a box, plug in a car, start and limit a session:
+In another terminal, try the API with `curl`: claim a box, plug in a car,
+start and limit a session:
 
 ```bash
 curl -s localhost:8080/chargers | jq '.chargers[].id'
