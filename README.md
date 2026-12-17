@@ -5,8 +5,8 @@ charge points.
 
 Charge points speak OCPP, a protocol where each box keeps a websocket open to
 a server. ocpp-rest is that server, and gives your application ordinary HTTP
-and JSON instead. Use any language or framework with an HTTP client; no OCPP
-library is needed.
+and JSON instead. Use any language or framework with an HTTP client;
+your application never has to deal with OCPP itself.
 
 Limit a charging session to 10 A on one phase:
 
@@ -50,7 +50,8 @@ charge points ──OCPP 1.6J, websocket──▶ [ocpp-rest] ◀──REST, JSO
 ```
 
 It is one Python process with one SQLite file, and needs no database server.
-A built-in simulator lets you develop without a charge point.
+OCPP messages are handled with the [`ocpp`](https://github.com/mobilityhouse/ocpp)
+library from The Mobility House. A built-in simulator lets you develop without a charge point.
 
 ## Why
 
