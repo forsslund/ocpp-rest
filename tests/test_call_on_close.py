@@ -17,7 +17,7 @@ PROMPT_S = 3            # "at once", with margin for a slow machine
 async def mute_peer(svc, cp_id: str):
     """A websocket peer that finishes the handshake and then neither reads
     nor writes: a call to it stays unanswered, and so does a close frame
-    (the half-open socket of README, "Superseded connections")."""
+    (the half-open socket of docs/admission.md, "Superseded connections")."""
     host, port = svc.settings.ocpp_host, svc.ocpp_ports[0]
     reader, writer = await asyncio.open_connection(host, port)
     writer.write((f"GET /OCPP16/{cp_id} HTTP/1.1\r\nHost: {host}:{port}\r\n"

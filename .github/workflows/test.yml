@@ -1,7 +1,7 @@
 # The test suite, on every push and pull request. No hardware and no other
 # services: the tests run against the simulated boxes.
-# On main, once they pass, the job deploy asks the operator's private
-# repository to deploy this commit (see that job).
+# On main, once they pass, the job deploy can start a deploy workflow in an
+# operator's own repository (see that job). Off unless configured.
 name: test
 
 on:
@@ -34,20 +34,21 @@ jobs:
       - name: Tests
         run: uv run pytest -q
 
-  # After the tests pass on main: start the deploy workflow in the
-  # operator's private repository (LeanCPMS Cloud: forsslund/fs-power-division,
-  # infra/README.md), which holds the server's key and the secrets. This repo
-  # holds only DEPLOY_TRIGGER_TOKEN, a token that may start workflows there
-  # and nothing else.
+  # Optional: after the tests pass on main, start the workflow
+  # deploy-prod.yml in the operator's own repository, which holds the server's
+  # key and the secrets. Runs only where the repository variable DEPLOY_REPO
+  # (owner/name) is set, so forks skip it. DEPLOY_TRIGGER_TOKEN is a token
+  # that may start workflows there and nothing else.
   deploy:
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_REPO != ''
     runs-on: ubuntu-latest
     steps:
-      - name: Start deploy-prod in fs-power-division
+      - name: Start the operator's deploy workflow
         env:
           GH_TOKEN: ${{ secrets.DEPLOY_TRIGGER_TOKEN }}
+          DEPLOY_REPO: ${{ vars.DEPLOY_REPO }}
         run: |
           test -n "$GH_TOKEN" || { echo "::error::secret DEPLOY_TRIGGER_TOKEN is not set"; exit 1; }
-          gh workflow run deploy-prod.yml --repo forsslund/fs-power-division --ref main \
+          gh workflow run deploy-prod.yml --repo "$DEPLOY_REPO" --ref main \
             -f app=ocpp-rest -f ref="$GITHUB_SHA"

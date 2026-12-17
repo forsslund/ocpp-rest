@@ -105,7 +105,7 @@ def test_scrypt_hash_and_basic_auth():
 def test_cp_id_from_path():
     assert cp_id_from_path("/OCPP16/SIM-AURA-6") == "SIM-AURA-6"
     assert cp_id_from_path("/OCPP16/SIM-DAWN-1/") == "SIM-DAWN-1"
-    assert cp_id_from_path("/ocpp/SBG%206?x=1") == "SBG 6"
+    assert cp_id_from_path("/ocpp/BOX%206?x=1") == "BOX 6"
     assert cp_id_from_path("/") == "" and cp_id_from_path("") == ""
 
 

@@ -1,5 +1,5 @@
-"""The append-only event log (ARCHITECTURE §4.6) -- the primary integration
-contract. Every event is one row in ocpp.events and one log line on stdout.
+"""The append-only event log -- the primary integration
+contract. Every event is one row in `events` and one log line on stdout.
 
 `EVENT_FIELDS` is the documented `data` shape per event type. `emit` fills
 missing keys with null so consumers can rely on every field being present.

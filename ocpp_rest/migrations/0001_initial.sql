@@ -1,5 +1,4 @@
--- ocpp-rest schema, SQLite (architecture §4.3). Fresh start in v0.3: the
--- Postgres-era lab databases are not migrated.
+-- ocpp-rest schema, SQLite.
 --
 -- Conventions, enforced by ocpp_rest/db.py rather than by SQLite:
 --   * timestamps are TEXT, ISO 8601 in UTC with microseconds
@@ -8,7 +7,7 @@
 --   * json columns (boot, capabilities, data, chargepoint_ids) are TEXT holding JSON.
 -- The runner wraps this file in one transaction and records it in schema_version.
 
--- Admission (§4.2). boot/capabilities/last_seen_at are convenience columns so
+-- Admission. boot/capabilities/last_seen_at are convenience columns so
 -- GET /chargers can describe a box that is not connected right now.
 -- claimed: false for a box that connected on its own (open admission), true
 -- once somebody PUT it. remote_address/first_seen_at: "first seen 12:03 from
@@ -41,7 +40,7 @@ CREATE TABLE IF NOT EXISTS connectors (
     PRIMARY KEY (chargepoint_id, connector_id)
 );
 
--- Persistent, monotonically increasing transaction ids (§4.1 guarantee 4).
+-- Persistent, monotonically increasing transaction ids.
 -- A single-row counter so that "bump to at least the id a box just showed
 -- us" and "allocate the next" are both one atomic UPDATE.
 CREATE TABLE IF NOT EXISTS transaction_counter (
@@ -50,7 +49,7 @@ CREATE TABLE IF NOT EXISTS transaction_counter (
 );
 INSERT OR IGNORE INTO transaction_counter (singleton, next_id) VALUES (1, 1);
 
--- Transactions (§4.5). connector_id is NULL when a StopTransaction arrives for
+-- Transactions. connector_id is NULL when a StopTransaction arrives for
 -- a transaction we never saw start nor meter (the box knows, we do not).
 CREATE TABLE IF NOT EXISTS transactions (
     chargepoint_id  TEXT    NOT NULL,
@@ -73,7 +72,7 @@ CREATE INDEX IF NOT EXISTS transactions_active_idx
     ON transactions (chargepoint_id, connector_id) WHERE stopped_at IS NULL;
 CREATE INDEX IF NOT EXISTS transactions_id_idx ON transactions (id);
 
--- What each connector *should* run at, with a TTL (§4.1 guarantee 2).
+-- What each connector *should* run at, with a TTL.
 CREATE TABLE IF NOT EXISTS desired_limits (
     chargepoint_id  TEXT    NOT NULL,
     connector_id    INTEGER NOT NULL,
@@ -105,7 +104,7 @@ CREATE TABLE IF NOT EXISTS issued_limits (
     PRIMARY KEY (chargepoint_id, connector_id)
 );
 
--- Authorizations pushed by core (§4.3). chargepoint_ids NULL = valid
+-- Authorizations pushed over REST. chargepoint_ids NULL = valid
 -- everywhere, else a JSON list of ids.
 CREATE TABLE IF NOT EXISTS authorizations (
     id_tag           TEXT PRIMARY KEY,
@@ -117,7 +116,7 @@ CREATE TABLE IF NOT EXISTS authorizations (
     updated_at       TEXT NOT NULL
 );
 
--- The primary integration contract (§4.6). Append-only. AUTOINCREMENT so a
+-- The primary integration contract. Append-only. AUTOINCREMENT so a
 -- seq is never reused, even if rows were ever deleted by hand; with one
 -- writer and autocommit inserts the sequence is also gap-free.
 CREATE TABLE IF NOT EXISTS events (
@@ -133,4 +132,4 @@ CREATE INDEX IF NOT EXISTS events_cp_seq_idx ON events (chargepoint_id, seq);
 CREATE INDEX IF NOT EXISTS events_event_seq_idx ON events (event, seq);
 
 -- The raw wire log is not a table: it is files, wire/<chargepoint>/<date>.jsonl
--- (architecture §4.3, ocpp_rest/wirelog.py).
+-- (ocpp_rest/wirelog.py).

@@ -4,7 +4,7 @@ Handlers do three things: answer the box per spec, update the gateway's
 picture of the world, and *learn* from the traffic. The last one is decisive:
 after a gateway restart the box reconnects without summarising anything, and
 the only thing that reveals a running transaction is the transactionId in
-MeterValues (underlag §6.2, §6.10).
+MeterValues (docs/hardware.md).
 
 Everything that must survive a reconnect lives in the gateway's per-id
 `CpState` and in the database, never on this object.
@@ -53,7 +53,7 @@ def _phases(d: dict | None) -> dict:
     return {p: d.get(p) for p in ("L1", "L2", "L3")}
 
 
-# Keys read from GetConfiguration at boot. Underlag §8: Aura and Dawn differ
+# Keys read from GetConfiguration at boot. Aura and Dawn differ (docs/hardware.md)
 # on every one of these, so they are read, not configured.
 CAPABILITY_KEYS = (
     "NumberOfConnectors", "SupportedFeatureProfiles",
@@ -142,7 +142,7 @@ class ChargePoint(BaseChargePoint):
     @property
     def responsive(self) -> bool:
         # Dawn once hung with the websocket open and total silence for sixteen
-        # minutes. Connected is not the same as responsive (underlag §6.9).
+        # minutes. Connected is not the same as responsive.
         return self.silence() < self.gw.settings.heartbeat_interval_s * 2
 
     async def close(self, reason: str = "closed") -> None:
@@ -269,7 +269,7 @@ class ChargePoint(BaseChargePoint):
             meter_start_wh=_int_or_none(meter_start), started_at=started_at, learned=False,
             authorized=(result == "Accepted"), last_meter_wh=_int_or_none(meter_start),
             last_meter_ts=started_at, now=now)
-        # The old profile died with its transaction (underlag §1).
+        # The old profile died with its transaction.
         await self.store.delete_issued(self.id, connector_id)
         self.st.verification.pop(connector_id, None)
         log.info("%s: transaction %s started on connector %s (idTag %s, %s)",
@@ -278,7 +278,7 @@ class ChargePoint(BaseChargePoint):
             "session_start", self.id, connector_id=connector_id, transaction_id=tx_id,
             id_tag=id_tag, meter_start_wh=_int_or_none(meter_start), started_at=started_at,
             authorized=(result == "Accepted"))
-        # Without a TxProfile the car sits at 6 A (underlag §6.1). Send the
+        # Without a TxProfile the car sits at 6 A. Send the
         # outlet's desired limit, or the default, as soon as the transaction
         # exists. Own task: the StartTransaction.conf with the id goes first.
         self.gw.spawn(self.gw.apply_limit(self.id, connector_id, reason="session_start"),
@@ -295,7 +295,7 @@ class ChargePoint(BaseChargePoint):
         if tx is None:
             # Started under a server incarnation that never heard of it and
             # never metered here either -- e.g. Dawn's transaction stopped
-            # from the Tesla app while the lab server was down (underlag §10).
+            # from the car's app while the gateway was down.
             # We do not know the connector; the box does not say.
             tx = await self.store.insert_transaction(
                 self.id, transaction_id, connector_id=None, id_tag=kwargs.get("id_tag"),
@@ -340,7 +340,7 @@ class ChargePoint(BaseChargePoint):
             tx = await self.store.get_transaction(self.id, transaction_id)
             if tx is None:
                 # We know nothing about this transaction -- it started before
-                # we did. Learn it (underlag §6.2).
+                # we did. Learn it.
                 other = await self.store.active_transaction(self.id, connector_id)
                 if other is not None:
                     await self.gw.close_transaction_inferred(
@@ -380,7 +380,7 @@ class ChargePoint(BaseChargePoint):
             ts=parsed["timestamp"], energy_wh=_num(parsed["energy_wh"]), power_w=parsed["power_w"],
             current=_phases(parsed["current"]), voltage=_phases(parsed["voltage"]),
             temperature_c=parsed["temperature_c"], raw=parsed["raw"])
-        # Verify continuously against what we requested (underlag §6.4).
+        # Verify continuously against what we requested.
         await self.gw.verify_sample(self.id, connector_id)
         return call_result.MeterValues()
 

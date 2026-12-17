@@ -1,6 +1,6 @@
 """Configuration from environment variables.
 
-Every value has a default that suits a local development machine; the README
+Every value has a default that suits a local development machine; docs/configuration.md
 carries the table. `Settings` is a plain dataclass so tests can construct one
 with short intervals instead of mutating the environment.
 """
@@ -19,7 +19,7 @@ def _bool(value: str | None, default: bool = False) -> bool:
 
 @dataclass
 class Settings:
-    # One SQLite file (architecture §4.3); created with its directory on start.
+    # One SQLite file; created with its directory on start.
     database_path: str = "./ocpp-rest.sqlite3"
 
     # Normally one port on localhost behind a TLS proxy (wss://). A list, so a
@@ -33,7 +33,7 @@ class Settings:
     rest_port: int = 8080
     api_key: str | None = None
 
-    # Admission (§4.2). "open": an unknown box is admitted, observed and
+    # Admission. "open": an unknown box is admitted, observed and
     # claimed later -- in the field the only thing you should need is the
     # right wss:// address. "closed": a strict list (404 for unknown ids).
     admission: str = "open"
@@ -53,19 +53,18 @@ class Settings:
 
     # The limit a new transaction gets when nothing was requested. 6 A is the
     # IEC 61851 minimum and what the box does on its own without a profile --
-    # safe but not useful. Without a profile nobody charges faster (underlag
-    # §6.1), so *something* is always sent.
+    # safe but not useful. Without a profile nobody charges faster, so *something* is always sent.
     default_amps: float = 6.0
     default_phases: int = 3
     default_limit_ttl_s: int = 300
     min_amps: float = 6.0       # IEC 61851: no lower PWM exists
     max_amps: float = 32.0      # one outlet; 50 % PWM
 
-    # Dead-man schedule (underlag §7.1, ARCHITECTURE §4.1 guarantee 3).
-    # UNVERIFIED ON HARDWARE -- see README.
+    # Dead-man schedule (docs/behaviour.md, "The safety net"). Verified on
+    # an Aura, not on a Dawn.
     # Window and refresh were 600/120 s until 2026-10: every SetChargingProfile
-    # makes Aura fw 155 flap Charging <-> SuspendedEVSE for ~6 s (lab,
-    # 2026-09-02, ~25 % of the energy lost); a refresh every two minutes alone
+    # makes Aura fw 155 flap Charging <-> SuspendedEVSE for ~6 s (measured
+    # with frequent re-sends: ~25 % of the energy lost); a refresh every two minutes alone
     # is ~5 % of the charging time spent flapping. 900/600 re-sends a quarter
     # as often; the price is that a dead ocpp-rest leaves cars at their last
     # limit for up to 15 minutes instead of 10. The 300 s margin covers a
@@ -77,7 +76,7 @@ class Settings:
     safety_fallback_phases: int = 1
     refresh_interval_s: float = 600.0
 
-    # Verification loop (§4.1 guarantee 6).
+    # Verification loop.
     divergence_samples: int = 3
 
     # After a changed limit is Accepted on a running transaction, ask the box
@@ -105,10 +104,10 @@ class Settings:
     # 2026-08-26). Read capabilities anyway after this many seconds.
     capabilities_delay_s: float = 5.0
     expiry_check_interval_s: float = 5.0
-    # Raw OCPP traffic as files, wire/<chargepoint>/<date>.jsonl (§4.3).
+    # Raw OCPP traffic as files, wire/<chargepoint>/<date>.jsonl.
     wire_log_dir: str = "./wire"
     wire_log_retention_days: int = 90
-    # An id_tag used in a REST start is auto-accepted for this long (§4.3).
+    # An id_tag used in a REST start is auto-accepted for this long.
     remote_start_grace_s: float = 120.0
     # POST /chargers/{id}/auth/rotate: a box that accepted a new key and is
     # still on the old connection this long later is disconnected, so it

@@ -1,6 +1,6 @@
 """`ocpp-rest --sim scenario.yaml`: a gateway with its own simulated boxes,
 so a consumer (LeanCPMS) can be developed without hardware and without
-running simulators of its own (architecture §5, §12).
+running simulators of its own.
 
 The boxes are `simbox.SimBoxRunner` instances in this process, connecting
 over loopback to the gateway's own OCPP listener. Everything above the
