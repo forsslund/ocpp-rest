@@ -12,6 +12,9 @@ Read `README.md` first, then the end of `LOGBOOK.md` (newest entry last).
 - **The hardware is the truth, not the specification.** Nothing a box says
   is trusted until it shows in measured values. What is known is in
   `docs/hardware.md`; keep it to what a user needs, without measurement logs.
+- **This repository is public.** Commits, branches, pull requests, issues,
+  comments and workflow logs are visible to everyone at once. Write nothing
+  about operators, customers, stations, drivers, servers or production.
 - **Never use real serial numbers or box ids** in code, tests, fixtures or
   docs. Simulated boxes are `SIM-*`; check every field of a recording.
 - **Every test passes without hardware and without other services.** Run
