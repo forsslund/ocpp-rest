@@ -36,10 +36,19 @@ See what the car does, with `GET /chargers/SIM-AURA-1` (shortened):
 }
 ```
 
-And follow everything that happens, in order, with `GET /events?since=25`:
+And follow everything that happens, in order, with `GET /events?since=25`.
+One event (shortened):
 
 ```json
-{"seq": 26, "event": "session_start", "chargepoint_id": "SIM-AURA-1", "connector_id": 1, "data": {"id_tag": "TEST", "...": "..."}}
+{
+  "seq": 26,
+  "ts": "2026-12-17T10:37:47.905336+00:00",
+  "chargepoint_id": "SIM-AURA-1",
+  "connector_id": 1,
+  "transaction_id": 1,
+  "event": "session_start",
+  "data": {"id_tag": "TEST", "meter_start_wh": 24476000, "authorized": true}
+}
 ```
 
 **[API documentation](https://forsslund.github.io/ocpp-rest/)** ·
