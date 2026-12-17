@@ -1,6 +1,6 @@
 # Logbook
 
-Newest entry last. Development before 2026-12-16 was logged privately.
+Newest entry last. Entries before 2026-12-16 are in the git history.
 
 ## 2026-12-16 — prepared for publication (PR, not merged)
 
