@@ -123,6 +123,8 @@ def test_settings_from_env_and_validation():
     assert (d.safety_window_s, d.refresh_interval_s) == (900, 600.0) and d.wire_log_dir == "./wire"
     assert d.meter_trigger_delay_s == 20.0
     assert d.hung_start_margin_s == 30.0
+    assert d.no_current_after_s == 30.0
+    assert Settings.from_env({"NO_CURRENT_AFTER_S": "0"}).no_current_after_s == 0
     assert Settings.from_env({"HUNG_START_MARGIN_S": "0"}).hung_start_margin_s == 0
     assert d.admission_window_max_s == 3600
     assert Settings.from_env({"OCPP_ADMISSION_WINDOW_MAX_S": "900"}).admission_window_max_s == 900
@@ -155,7 +157,7 @@ def test_event_catalogue_matches_architecture():
     expected = {"connected", "boot", "disconnected", "unknown_chargepoint", "status_change", "authorize",
                 "session_start", "session_learned", "session_end", "meter_values", "limit_sent",
                 "limit_verification", "limit_expired", "limit_divergence", "command", "auth_key", "error",
-                "superseded", "admission"}
+                "superseded", "admission", "no_current"}
     assert set(EVENT_FIELDS) == expected
 
 

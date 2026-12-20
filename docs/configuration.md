@@ -24,6 +24,7 @@ Environment variables, all optional. `.env.example` lists them with the defaults
 | `REFRESH_INTERVAL_S` | `600` | re-issue an active profile when it is this old; must be `< SAFETY_WINDOW_S` (checked every quarter of it) |
 | `METER_TRIGGER_DELAY_S` | `20` | after a changed limit is `Accepted` on a running transaction, send `TriggerMessage(MeterValues)` for that connector this many seconds later (the car has ramped by then); `0` = never. Only to boxes whose `SupportedFeatureProfiles` include `RemoteTrigger`; a refresh of an unchanged, already `Accepted` limit never triggers |
 | `HUNG_START_MARGIN_S` | `30` | a connector still `Preparing` without a transaction this many seconds after the box's `ConnectionTimeOut` has passed for a remote start is released (see [behaviour.md](behaviour.md#hung-remote-starts)); `0` = never |
+| `NO_CURRENT_AFTER_S` | `30` | a connector in `SuspendedEVSE` this long although its transaction has a limit above 0 A: the box is asked why, and the answer is the event `no_current` (see [behaviour.md](behaviour.md#no-current)); `0` = never. Checked every `EXPIRY_CHECK_INTERVAL_S`; ChargeAmps only |
 | `DIVERGENCE_SAMPLES` | `3` | consecutive `under`/`phase_mismatch` samples before the one re-send, and again before `limit_divergence` |
 | `HEARTBEAT_INTERVAL_S` | `60` | sent in `BootNotification.conf`; `responsive` = last message younger than 2× this |
 | `CALL_TIMEOUT` | `60` | seconds to wait for a box to answer a call |

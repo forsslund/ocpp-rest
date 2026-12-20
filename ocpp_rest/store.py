@@ -368,6 +368,11 @@ class Store:
         params.append(limit)
         return await self.db.fetch(sql, params)
 
+    async def has_event(self, event: str, cp_id: str, transaction_id: int) -> bool:
+        return await self.db.fetchone(
+            "SELECT 1 AS found FROM events WHERE event = ? AND chargepoint_id = ? AND transaction_id = ? "
+            "LIMIT 1", (event, cp_id, transaction_id)) is not None
+
     async def latest_seq(self) -> int:
         row = await self.db.fetchone("SELECT COALESCE(MAX(seq), 0) AS seq FROM events")
         return int(row["seq"])

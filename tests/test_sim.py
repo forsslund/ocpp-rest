@@ -22,11 +22,13 @@ def test_parse_scenario():
     cfgs = parse_scenario({"boxes": [
         {"id": "SIM-AURA-1"},
         {"id": "SIM-DAWN-1", "connectors": 1, "model": "DAWN", "max_stack_level": 32,
-         "skip_boot_on_reconnect": True, "auth_key": "k", "meter_interval": 10}]})
+         "skip_boot_on_reconnect": True, "auth_key": "k", "meter_interval": 10,
+         "cable_fault": True}]})
     assert [c.cp_id for c in cfgs] == ["SIM-AURA-1", "SIM-DAWN-1"]
     assert cfgs[0].connectors == 2 and cfgs[0].ctl_port is None and cfgs[0].auth_key is None
     assert cfgs[1].connectors == 1 and cfgs[1].max_stack_level == 32 and cfgs[1].skip_boot_on_reconnect
     assert cfgs[1].auth_key == "k" and cfgs[1].meter_interval == 10.0 and cfgs[1].model == "DAWN"
+    assert cfgs[1].cable_fault and not cfgs[0].cable_fault
     bad = [
         None, {"boxes": []}, {"boxes": [{"id": "SIM-1"}], "speed": 10},
         {"boxes": [{"id": "AURA-1"}]},                                 # not a SIM- id

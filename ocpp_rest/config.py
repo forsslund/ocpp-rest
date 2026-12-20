@@ -98,6 +98,13 @@ class Settings:
     # cancel a driver's valid start.
     hung_start_margin_s: float = 30.0
 
+    # A connector in SuspendedEVSE this long, although its transaction has a
+    # limit above 0 A, is looked into: the box is asked why, once per
+    # transaction, and the answer is the event `no_current`. 0 = never. Only
+    # ChargeAmps boxes can be asked. An Aura is in SuspendedEVSE for ~6 s
+    # after every limit change, which is not a fault.
+    no_current_after_s: float = 30.0
+
     heartbeat_interval_s: int = 60
     call_timeout_s: float = 60.0
     # A box that merely reconnects sends no BootNotification (Dawn, verified
@@ -160,6 +167,7 @@ class Settings:
         s.divergence_samples = int(e.get("DIVERGENCE_SAMPLES", s.divergence_samples))
         s.meter_trigger_delay_s = float(e.get("METER_TRIGGER_DELAY_S", s.meter_trigger_delay_s))
         s.hung_start_margin_s = float(e.get("HUNG_START_MARGIN_S", s.hung_start_margin_s))
+        s.no_current_after_s = float(e.get("NO_CURRENT_AFTER_S", s.no_current_after_s))
         s.heartbeat_interval_s = int(e.get("HEARTBEAT_INTERVAL_S", s.heartbeat_interval_s))
         s.call_timeout_s = float(e.get("CALL_TIMEOUT", s.call_timeout_s))
         s.capabilities_delay_s = float(e.get("CAPABILITIES_DELAY_S", s.capabilities_delay_s))

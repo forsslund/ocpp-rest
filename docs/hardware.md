@@ -24,6 +24,13 @@ What these boxes do, and the gateway is built around:
   started within `ConnectionTimeOut` of the first and no cable is plugged in,
   the first stays in `Preparing`. The gateway
   [releases it](behaviour.md#hung-remote-starts).
+- **An Aura can say why it gives no current,** if asked while it happens:
+  `DataTransfer` with `vendorId` `com.chargeamps` and `messageId`
+  `ChargingLimitations` lists each connector's limits. In a failed charge
+  every limit was 6 A or more except `Cable Limit`, which was 0. Not verified:
+  a free connector also shows `Cable Limit` 0, and the value in a normal
+  charge has not been measured. The gateway
+  [asks by itself](behaviour.md#no-current).
 - **Phases are in the box's own order.** If the installer rotated them, the
   box's L1 is another phase in the building.
 - **Aura wants `AuthorizationKey` hex-encoded.** `auth/rotate` does that.

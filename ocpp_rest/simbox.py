@@ -40,6 +40,12 @@ it reproduces (docs/hardware.md):
     Aura 2026-12-16; that it is a shared timer is a guess). ASSUMPTIONS: a
     cable in a hung connector starts the session, and Inoperative is kept
     across a reboot
+  * with cable_fault every session fails the way one did on an Aura (fw 155):
+    the limit is Accepted, the connector goes to SuspendedEVSE with NoError,
+    no current flows
+  * DataTransfer com.chargeamps / ChargingLimitations answers with each
+    connector's limits. Cable Limit is 0 with cable_fault and on a free
+    connector (both measured). ASSUMPTION: it is 32 in a normal charge
   * TriggerMessage(MeterValues) answers Accepted and then sends one
     MeterValues (context Trigger) for the requested connector, or for all
     of them without connectorId; it only reads, the energy register advances
@@ -144,6 +150,7 @@ class SimBoxConfig:
     auto_plug: bool = True
     connection_timeout: int = 180        # ConnectionTimeOut until ChangeConfiguration changes it
     one_start_timer: bool = True         # the Aura fault; False = a timer per connector
+    cable_fault: bool = False            # no session gets any current, and Cable Limit is 0
     reject_availability: bool = False    # answer every ChangeAvailability with Rejected
     vendor: str = "Charge Amps"
     model: str = "AURA"
@@ -490,6 +497,37 @@ class SimBox(BaseChargePoint):
         asyncio.create_task(send())
         return call_result.TriggerMessage(status="Accepted")
 
+    @on(Action.data_transfer)
+    async def on_data_transfer(self, vendor_id, message_id=None, data=None, **kw):
+        if vendor_id != "com.chargeamps":
+            return call_result.DataTransfer(status="UnknownVendorId")
+        if message_id != "ChargingLimitations":
+            return call_result.DataTransfer(status="UnknownMessageId")
+        return await self.charging_limitations()
+
+    async def charging_limitations(self):
+        """The reply of an Aura (fw 155): JSON in a string."""
+        connectors = []
+        for c in self.runner.connectors.values():
+            limits = [{"limitationId": 1, "limitationName": "HW Limit", "current": 32, "phases": 3},
+                      {"limitationId": 2, "limitationName": "Installation Limit", "current": 32, "phases": 3},
+                      {"limitationId": 3, "limitationName": "Assigned Limit", "current": 32, "phases": 3},
+                      {"limitationId": 4, "limitationName": "User Limit", "current": 32}]
+            offered = 32
+            eff = self.runner.effective_limit(c)
+            if eff is not None:
+                offered = eff["amps"]
+                limits.append({"limitationId": 6, "limitationName": "TxProfile",
+                               "current": eff["amps"], "phases": eff["phases"]})
+            cable = 32 if c.tx_id is not None and not self.cfg.cable_fault else 0
+            limits.append({"limitationId": 9, "limitationName": "Cable Limit", "current": cable})
+            if c.tx_id is not None:            # a free Aura connector offers 32 A all the same
+                offered = min(offered, cable)
+            connectors.append({"connectorId": c.n, "currentOffered": offered, "phasesOffered": 3,
+                               "limitations": limits})
+        return call_result.DataTransfer(
+            status="Accepted", data=json.dumps({"version": 1, "connectors": connectors}))
+
     @on(Action.reset)
     async def on_reset(self, type, **kw):
         asyncio.create_task(self.runner.reboot())
@@ -678,7 +716,7 @@ class SimBoxRunner:
                 "stack_level": prof.stack_level, "period_index": idx, "periods": len(prof.periods)}
 
     def currents(self, c: Connector, now: datetime) -> list[float]:
-        if c.tx_id is None or not c.plugged:
+        if c.tx_id is None or not c.plugged or self.cfg.cable_fault:
             return [0.0, 0.0, 0.0]
         eff = self.effective_limit(c, now)
         if eff is not None:
@@ -790,7 +828,7 @@ class SimBoxRunner:
                 return
             log.info("connector %s: transaction %s started, charging at %s A (no profile yet)",
                      c.n, c.tx_id, PILOT_MIN_A)
-            await self.set_status(c, "Charging")
+            await self.set_status(c, "SuspendedEVSE" if self.cfg.cable_fault else "Charging")
         except Exception as e:  # noqa: BLE001
             log.info("connector %s: start_session failed: %s", c.n, e)
 

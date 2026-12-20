@@ -13,6 +13,7 @@ and `test_replay.py` replays recorded traffic from `tests/fixtures/`.
 | `ocpp_rest/app.py` | starts everything; admission at the handshake |
 | `ocpp_rest/chargepoint.py` | messages from the box |
 | `ocpp_rest/gateway.py` | commands, limits, verification, background loops |
+| `ocpp_rest/chargeamps.py` | the question only ChargeAmps boxes can answer: why no current |
 | `ocpp_rest/rest.py` | the REST API |
 | `ocpp_rest/events.py` | the event types |
 | `ocpp_rest/store.py`, `db.py` | all SQL, and SQLite access |

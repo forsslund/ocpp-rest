@@ -99,7 +99,7 @@ function render(chargers) {
 function logLine(ev) {
   const skip = new Set(['raw', 'capabilities']);
   const data = Object.entries(ev.data || {}).filter(([k]) => !skip.has(k)).map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' ');
-  const cls = ev.event === 'limit_divergence' || (ev.event === 'limit_verification' && ev.data.verdict === 'over') || ev.event === 'error' ? 'bad'
+  const cls = ev.event === 'limit_divergence' || ev.event === 'no_current' || (ev.event === 'limit_verification' && ev.data.verdict === 'over') || ev.event === 'error' ? 'bad'
             : ['limit_sent', 'session_start', 'boot'].includes(ev.event) ? 'good' : '';
   const d = document.createElement('div');
   d.innerHTML = `<span class="t">${esc(ev.ts.slice(11, 19))}</span> <span class="e">${esc(ev.chargepoint_id || '')}${ev.connector_id != null ? ':' + ev.connector_id : ''}</span> <span class="${cls}">${esc(ev.event)}</span> ${esc(data)}`;
