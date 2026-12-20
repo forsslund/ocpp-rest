@@ -216,9 +216,12 @@ class ChargePoint(BaseChargePoint):
     @on(Action.status_notification)
     async def on_status_notification(self, connector_id, status, error_code, **kwargs):
         now = self.gw.now()
-        old = self.st.connectors.get(connector_id, {}).get("status")
+        previous = self.st.connectors.get(connector_id, {})
+        old = previous.get("status")
         self.st.connectors[connector_id] = {
             "status": status, "error_code": error_code, "ts": now,
+            # ts is the latest report, since the first one of this status
+            "since": previous.get("since", previous["ts"]) if old == status else now,
             "info": kwargs.get("info"), "vendor_error_code": kwargs.get("vendor_error_code"),
         }
         if old == "Preparing" and status != "Preparing":

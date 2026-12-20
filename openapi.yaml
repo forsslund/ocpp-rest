@@ -1926,7 +1926,7 @@ components:
       type: string
       enum: [connected, boot, disconnected, unknown_chargepoint, superseded, admission, status_change,
              authorize, session_start, session_learned, session_end, meter_values, limit_sent,
-             limit_verification, limit_expired, limit_divergence, command, auth_key, error]
+             limit_verification, limit_expired, limit_divergence, no_current, command, auth_key, error]
 
     EventEnvelope:
       type: object
@@ -1976,6 +1976,7 @@ components:
         - $ref: '#/components/schemas/LimitVerificationEvent'
         - $ref: '#/components/schemas/LimitExpiredEvent'
         - $ref: '#/components/schemas/LimitDivergenceEvent'
+        - $ref: '#/components/schemas/NoCurrentEvent'
         - $ref: '#/components/schemas/CommandEvent'
         - $ref: '#/components/schemas/AuthKeyEvent'
         - $ref: '#/components/schemas/ErrorEvent'
@@ -1998,6 +1999,7 @@ components:
           limit_verification: '#/components/schemas/LimitVerificationEvent'
           limit_expired: '#/components/schemas/LimitExpiredEvent'
           limit_divergence: '#/components/schemas/LimitDivergenceEvent'
+          no_current: '#/components/schemas/NoCurrentEvent'
           command: '#/components/schemas/CommandEvent'
           auth_key: '#/components/schemas/AuthKeyEvent'
           error: '#/components/schemas/ErrorEvent'
@@ -2336,6 +2338,73 @@ components:
                   type: string
                   enum: [under, phase_mismatch]
                 resends: {type: integer}
+
+    NoCurrentEvent:
+      description: |
+        The box holds the current back: the connector has been in
+        `SuspendedEVSE` for `NO_CURRENT_AFTER_S` (30 s) although the box has
+        accepted a limit above 0 A for the transaction. The gateway asked the
+        box why, and this is the answer. At most once per transaction, and
+        only from boxes that can be asked (ChargeAmps); for other makes the
+        absence of this event says nothing. Not sent for a pause (0 A) or for
+        `SuspendedEV`, the car's own choice. The session goes on. The question
+        and the raw reply are in `/wire`, not in a `command` event.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - properties:
+            event: {const: no_current}
+            data:
+              type: object
+              required: [cause, detail, issued_amps, issued_phases, limits]
+              properties:
+                cause:
+                  type: string
+                  enum: [cable, installation, hardware, profile, other, unknown]
+                  description: |
+                    What the limits below 6 A have in common. `cable`: the
+                    cable or how it sits in the connector. `installation`: the
+                    current configured for the installation. `hardware`: the
+                    box's own rating. `profile`: a charging profile, not
+                    necessarily the gateway's. `other`: a limit of another
+                    kind, named in `detail`. `unknown`: no limit is below 6 A,
+                    they point to different causes, or the box gave no
+                    readable answer.
+
+                    Not verified: `cable` rests on a reading of 0 A in one
+                    failed charge on an Aura. That the value is above 0 in a
+                    normal charge has not been measured.
+                detail: {type: string, description: 'For a person to read: the limits below 6 A, or why there is no answer.'}
+                issued_amps: {type: number}
+                issued_phases: {$ref: '#/components/schemas/Phases'}
+                limits:
+                  type: [array, 'null']
+                  description: Every limit the box listed for the connector, with the box's own names. `null` without a readable answer.
+                  items:
+                    type: object
+                    required: [name, amps, phases]
+                    properties:
+                      name: {type: string}
+                      amps: {type: number}
+                      phases: {type: [integer, 'null']}
+      example:
+        seq: 31
+        ts: '2026-12-20T12:00:31.204518+00:00'
+        chargepoint_id: SIM-AURA-1
+        connector_id: 1
+        transaction_id: 1
+        event: no_current
+        data:
+          cause: cable
+          detail: Cable Limit 0 A
+          issued_amps: 6.0
+          issued_phases: 3
+          limits:
+            - {name: HW Limit, amps: 32.0, phases: 3}
+            - {name: Installation Limit, amps: 32.0, phases: 3}
+            - {name: Assigned Limit, amps: 32.0, phases: 3}
+            - {name: User Limit, amps: 32.0, phases: null}
+            - {name: TxProfile, amps: 6.0, phases: 3}
+            - {name: Cable Limit, amps: 0.0, phases: null}
 
     CommandEvent:
       description: |

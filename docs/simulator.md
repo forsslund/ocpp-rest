@@ -23,7 +23,9 @@ boxes:
 
 Also per box: `auth_key`, `authorization_key` (how it reacts to a new key:
 `hex`, `rejected`, `ignored`, `garbled` or `reboot`), `vendor`, `firmware`,
-`meter_interval` and `reconnect_delay` (seconds).
+`meter_interval` and `reconnect_delay` (seconds), and `cable_fault: true`: the
+box accepts every limit but gives no current, so each session leads to the
+event `no_current` with the cause `cable`.
 
 Claim the boxes as usual, then play the driver:
 

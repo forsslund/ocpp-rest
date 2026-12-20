@@ -16,12 +16,13 @@ from datetime import datetime, timedelta, timezone
 from ocpp.exceptions import OCPPError
 from ocpp.v16 import call
 
+from . import chargeamps
 from .auth import hash_key, is_authorization_key, new_auth_key, parse_basic_auth, redact_config, verify_key
 from .config import Settings
 from .events import Events
 from .store import Store
 from .util import now_utc
-from .verify import DIVERGENT_VERDICTS, verify
+from .verify import DIVERGENT_VERDICTS, PAUSED_MAX_A, verify
 from .wirelog import WireLog
 
 log = logging.getLogger("ocpp-rest.gw")
@@ -93,6 +94,9 @@ RELEASE_GAP_S = 1.0
 # An Operative the box did not take is sent again this often on the same
 # connection, and at once on a new one.
 OPERATIVE_RETRY_S = 60.0
+# How long to wait for the answer to "why no current?". Shorter than
+# CALL_TIMEOUT: limits for the same box wait in line behind the question.
+NO_CURRENT_TIMEOUT_S = 15.0
 
 
 def _seconds(value) -> float | None:
@@ -128,6 +132,7 @@ class Gateway:
         self._starts: dict[tuple[str, int | None], RemoteStart] = {}   # (cp, connector) -> the latest
         self._availability_locks: dict[str, asyncio.Lock] = {}
         self._operative_retry: dict[tuple[str, int], tuple] = {}   # (cp, connector) -> (connection, monotonic)
+        self._no_current_asked: dict[tuple[str, int], int] = {}    # (cp, connector) -> transaction id
         self._key_locks: dict[str, asyncio.Lock] = {}
         # cp -> [first, last, count] of refused handshakes while a key is pending
         self._key_refused: dict[str, list] = {}
@@ -350,7 +355,7 @@ class Gateway:
 
     # --- OCPP calls ---------------------------------------------------------
 
-    async def call(self, cp, payload) -> dict:
+    async def call(self, cp, payload, timeout: float | None = None) -> dict:
         """Send one call and return the response as a dict. At most one
         outstanding call per charge point (Aura serialisation). A CALLERROR from the box becomes a GatewayError -- quirks must
         show, never be swallowed (suppress=False).
@@ -362,7 +367,10 @@ class Gateway:
         Unless the answer is already read: a box that answers and closes at
         once (Aura after a key rotation, any box after Reset) has answered.
         The library checks an answer in a thread, so the connection can be
-        gone before the call has returned."""
+        gone before the call has returned.
+
+        `timeout` replaces CALL_TIMEOUT when it is shorter, for a call that
+        must not keep the others waiting that long."""
         lock = self._call_locks.setdefault(cp.id, asyncio.Lock())
         async with lock:
             if self.connections.get(cp.id) is not cp:
@@ -371,15 +379,17 @@ class Gateway:
             request = asyncio.ensure_future(cp.call(payload, suppress=False, unique_id=unique_id))
             gone = asyncio.ensure_future(cp.gone.wait())
             try:
-                await asyncio.wait({request, gone}, return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait({request, gone}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
                 if not request.done() and cp.answer_read == unique_id:
                     # Not a wait for the box: the answer is here, and what is
                     # left is the library's check of it.
                     await asyncio.wait({request})
-                answered = request.done()
+                answered, timed_out = request.done(), not gone.done()
             finally:
                 request.cancel()
                 gone.cancel()
+            if not answered and timed_out:
+                raise GatewayError(f"{cp.id} did not answer within {timeout:g} s", 504)
             if not answered:
                 raise GatewayError(
                     f"{cp.id}: connection closed or superseded with {type(payload).__name__} unanswered", 409)
@@ -853,6 +863,82 @@ class Gateway:
                     del self._starts[key]
             return r
 
+    # --- no current although there is a limit -------------------------------
+
+    async def check_no_current(self) -> None:
+        """Find connectors where the box has held the current back for
+        NO_CURRENT_AFTER_S, and ask it why. One task per question, so that a
+        slow box holds up no other."""
+        for cp_id in list(self.connections):
+            st, cp = self.state_for(cp_id), self._settled_connection(cp_id)
+            if cp is None or (st.boot or {}).get("charge_point_vendor") != chargeamps.VENDOR:
+                continue
+            for connector_id in [n for n in st.connectors if n != 0]:
+                held = await self._held_back(cp_id, connector_id)
+                if held is None or not self._held_long_enough(cp, connector_id, held[1]):
+                    continue
+                key, tx_id = (cp_id, connector_id), held[0]["id"]
+                if self._no_current_asked.get(key) == tx_id:
+                    continue
+                # Before it is sent: whatever comes of it, it is not repeated.
+                self._no_current_asked[key] = tx_id
+                # The log remembers it across a restart of the gateway.
+                if not await self.store.has_event("no_current", cp_id, tx_id):
+                    self.spawn(self._ask_no_current(cp, connector_id, tx_id),
+                               name=f"no_current:{cp_id}:{connector_id}")
+
+    async def _held_back(self, cp_id: str, connector_id: int) -> tuple[dict, dict] | None:
+        """(transaction, issued limit) if the box says that it, not the car,
+        withholds the current, although it has accepted a limit to charge at."""
+        if self.state_for(cp_id).connectors.get(connector_id, {}).get("status") != "SuspendedEVSE":
+            return None
+        tx = await self.store.active_transaction(cp_id, connector_id)
+        issued = await self.store.get_issued(cp_id, connector_id)
+        if (tx is None or issued is None or issued["transaction_id"] != tx["id"]
+                or issued["box_status"] != "Accepted" or float(issued["amps"]) < self.settings.min_amps):
+            return None
+        return tx, issued
+
+    def _held_long_enough(self, cp, connector_id: int, issued: dict) -> bool:
+        st = self.state_for(cp.id)
+        status, meter = st.connectors[connector_id], st.meter.get(connector_id)
+        # Time under an earlier limit (a pause) does not count, nor time when
+        # the box was away and could not say that the status had changed.
+        since = max(status.get("since", status["ts"]), issued["changed_at"] or issued["sent_at"],
+                    cp.connected_at)
+        if (self.now() - since).total_seconds() < self.settings.no_current_after_s:
+            return False
+        if meter is not None and meter["received_at"] >= since and meter["current"]:
+            return max(meter["current"].values()) <= PAUSED_MAX_A
+        # No reading to go by. Then the status must be from this connection: a
+        # box that reconnects does not always repeat it.
+        return status["ts"] >= cp.connected_at
+
+    async def _ask_no_current(self, cp, connector_id: int, tx_id: int) -> None:
+        """Ask once and log the answer. A refusal, a timeout or a lost
+        connection also gives the event, with the cause `unknown`."""
+        limits = None
+        try:
+            r = await self.call(cp, call.DataTransfer(**chargeamps.QUESTION), timeout=NO_CURRENT_TIMEOUT_S)
+        except GatewayError as e:
+            cause, detail = "unknown", f"error: {e}"
+        else:
+            if r.get("status") == "Accepted":
+                limits = chargeamps.read_limits(r.get("data"), connector_id)
+                cause, detail = (chargeamps.find_cause(limits, self.settings.min_amps) if limits
+                                 else ("unknown", "the box's answer could not be read"))
+            else:
+                cause, detail = "unknown", f"the box answered {r.get('status')}"
+        held = await self._held_back(cp.id, connector_id)
+        if held is None or held[0]["id"] != tx_id:
+            log.info("%s: connector %s no longer held back -- answer dropped", cp.id, connector_id)
+            return
+        log.warning("%s: connector %s gives no current (tx %s): %s, %s",
+                    cp.id, connector_id, tx_id, cause, detail)
+        await self.events.emit(
+            "no_current", cp.id, connector_id=connector_id, transaction_id=tx_id, cause=cause,
+            detail=detail, issued_amps=_f(held[1]["amps"]), issued_phases=held[1]["phases"], limits=limits)
+
     # --- transactions -------------------------------------------------------
 
     async def close_transaction_inferred(self, cp_id: str, tx: dict, reason: str) -> None:
@@ -1247,6 +1333,9 @@ class Gateway:
                 self._loop(self.refresh_profiles, self.refresh_tick_s(), "refresh")))
         self._bg.append(asyncio.create_task(
             self._loop(self.tend_connectors, s.expiry_check_interval_s, "connectors")))
+        if s.no_current_after_s > 0:
+            self._bg.append(asyncio.create_task(
+                self._loop(self.check_no_current, s.expiry_check_interval_s, "no_current")))
         self._bg.append(asyncio.create_task(self._loop(self.prune_wire_log, 3600, "wire_prune")))
         self._bg.append(asyncio.create_task(
             self._loop(self.settle_pending_auth_keys, s.expiry_check_interval_s, "auth_key_settle")))

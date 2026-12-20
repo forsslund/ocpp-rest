@@ -81,6 +81,8 @@ of LeanCPMS, a charge point management system, and is usable on its own.
   switching per connector, pause at 0 A and resume.
 - **Verified limits:** each limit is checked against `MeterValues`, re-sent
   once if it did not take, then reported as `limit_divergence`.
+- **No current, explained:** when a ChargeAmps box accepts a limit but holds
+  the current back, it is asked why, and `no_current` gives the cause.
 - **Safe when things die:** limits expire to a safe default if your code
   stops renewing them, and the box itself drops to 6 A on one phase if the
   gateway goes away.

@@ -51,6 +51,24 @@ got no cable (see [hardware.md](hardware.md)). When `ConnectionTimeOut` plus
   box accepts it, also after a restart.
 - An `Inoperative` you send yourself is respected.
 
+## No current
+
+A box can accept a limit and still hold the current back: the connector says
+`SuspendedEVSE` with `NoError`, and nothing in standard OCPP says why. When
+that has lasted `NO_CURRENT_AFTER_S` the gateway asks the box and logs the
+event `no_current`, with a `cause` and the box's own list of limits.
+
+- Only ChargeAmps boxes are asked (a vendor-specific `DataTransfer`, see
+  [hardware.md](hardware.md)). Other makes give no event.
+- A pause (0 A) does not count, nor does `SuspendedEV`, which is the car's
+  choice, nor the short pause an Aura makes at every limit change.
+- It asks once per transaction. If the box refuses, does not answer within
+  15 s or disconnects, the event comes with the cause `unknown`. If the
+  current is released while the box is being asked, there is no event.
+- It changes nothing: the session and its limit go on as before.
+- **Not verified:** the cause `cable` rests on `Cable Limit` 0 in one failed
+  charge. That it is above 0 in a normal charge has not been measured.
+
 ## Database and files
 
 State is one SQLite file (`DATABASE_PATH`), migrated at startup. Read it
